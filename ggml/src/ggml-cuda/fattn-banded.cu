@@ -640,7 +640,8 @@ static __global__ void flash_attn_ext_banded_vec(
         const int32_t * __restrict__ q_pos_d,
         const int64_t kpos_s1,
         const int64_t qpos_s1,
-        const int causal) {
+        const int causal,
+        const bool skip_masked_chunks) {
     constexpr int NT  = fattn_banded_vec_threads;
     constexpr int E   = 8;                 // dimensions per lane
     constexpr int T   = D / E;             // lanes per cell
@@ -710,9 +711,28 @@ static __global__ void flash_attn_ext_banded_vec(
     __syncthreads();
 
     const int64_t c_begin = ic*chunk;
-    const int64_t c_end   = min(c_begin + chunk, n_kv);
+    int64_t c_end         = min(c_begin + chunk, n_kv);
     const char * k_base = k + uint64_t(ih_kv)*k_nb2 + uint64_t(ib)*k_nb3;
     const char * v_base = v + uint64_t(ih_kv)*v_nb2 + uint64_t(ib)*v_nb3;
+
+    // An empty chunk contributes no weight or value. Keep the original chunk
+    // partition and partial-result layout for the visible chunks.
+    if (skip_masked_chunks) {
+        const char * batch_mask = mask + uint64_t(ib % mask_ne3)*m_nb3;
+        bool visible = false;
+        for (int iq = iq_r[0]; iq <= iq_r[n_rows - 1] && !visible; ++iq) {
+            const half * row_mask = reinterpret_cast<const half *>(batch_mask + uint64_t(iq)*m_nb1);
+            for (int64_t c = c_begin + tid; c < c_end; c += NT) {
+                if (__half2float(row_mask[c]) != -INFINITY) {
+                    visible = true;
+                    break;
+                }
+            }
+        }
+        if (!__syncthreads_or(visible)) {
+            c_end = c_begin;
+        }
+    }
 
     for (int64_t c0 = c_begin; c0 < c_end; c0 += TC) {
         // every load of the tile first: group grp takes cells grp, grp + NG, ...
@@ -1006,15 +1026,27 @@ static void fattn_banded_vec_launch(ggml_backend_cuda_context & ctx, ggml_tensor
     const int64_t n_q  = q->ne[1];
     const int64_t n_kv = k->ne[1];
     const int64_t G    = q->ne[2]/k->ne[2];
+    const ggml_tensor * k_pos = dst->src[7];
+    const ggml_tensor * q_pos = dst->src[8];
     // rows per block: the GQA groups of as many queries as fit 8 rows (one query: its group alone), else 8
     // (Q heads of a KV head in steps of 8)
-    const int     NR   = G > 8 ? 8 : int(G*std::min<int64_t>(n_q, 8/G));
+    const int grouped_rows = G > 8 ? 8 : int(G*std::min<int64_t>(n_q, 8/G));
+    static const bool split_queries = [] {
+        const char * env = getenv("GGML_CUDA_BANDED_VEC_ONE_QUERY");
+        return env && atoi(env) != 0;
+    }();
+    // Independent queries in a unified cache often have disjoint visible
+    // chunks. Assign each query its own block so the whole chunk can be skipped.
+    const int NR = split_queries && G < grouped_rows && n_q >= 2 && n_q <= 4 && k_pos && m &&
+        k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0 ? int(G) : grouped_rows;
     const int64_t n_rb = (n_q*G + NR - 1)/NR;
 
     // split the cells so that the grid fills the GPU
     constexpr int64_t tile      = fattn_banded_vec_threads/16*fattn_banded_vec_cpg; // D = 128
     constexpr int64_t min_chunk = 4*tile;
-    const int64_t base_blocks = k->ne[2]*n_rb*q->ne[3];
+    // Keep the original split-K partition when changing only the query grouping.
+    const int64_t grouped_blocks = (n_q*G + grouped_rows - 1)/grouped_rows;
+    const int64_t base_blocks = k->ne[2]*grouped_blocks*q->ne[3];
     // one wave of resident blocks, 3 per SM
     const int64_t target      = int64_t(ggml_cuda_info().devices[ctx.device].nsm)*3;
     int64_t n_chunks = std::max<int64_t>(1, std::min<int64_t>(target/base_blocks, (n_kv + min_chunk - 1)/min_chunk));
@@ -1031,12 +1063,17 @@ static void fattn_banded_vec_launch(ggml_backend_cuda_context & ctx, ggml_tensor
     const int64_t sinks_s1 = sinks && sinks->ne[1] > 1 ? int64_t(sinks->nb[1] / sizeof(float)) : 0;
     const int64_t sinks_s2 = sinks && sinks->ne[2] > 1 ? int64_t(sinks->nb[2] / sizeof(float)) : 0;
 
-    const ggml_tensor * k_pos = dst->src[7];
-    const ggml_tensor * q_pos = dst->src[8];
     const int32_t * k_pos_d = k_pos ? (const int32_t *) k_pos->data : nullptr;
     const int32_t * q_pos_d = q_pos ? (const int32_t *) q_pos->data : nullptr;
     const int64_t kpos_s1 = k_pos && k_pos->ne[1] > 1 ? k_pos->ne[0] : 0;
     const int64_t qpos_s1 = q_pos && q_pos->ne[1] > 1 ? q_pos->ne[0] : 0;
+
+    static const bool skip_masked = [] {
+        const char * env = getenv("GGML_CUDA_BANDED_VEC_SKIP_MASKED");
+        return env && atoi(env) != 0;
+    }();
+    const bool skip_masked_chunks = skip_masked && n_q > 1 && n_chunks > 1 && k_pos && m && m->ne[2] == 1 &&
+        k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0;
 
     const dim3 blocks(k->ne[2], n_chunks, n_rb*q->ne[3]);
 #define LAUNCH_BANDED_VEC_T(DD, NRR, TK, TV) \
@@ -1047,7 +1084,7 @@ static void fattn_banded_vec_launch(ggml_backend_cuda_context & ctx, ggml_tensor
         m ? m->ne[2] : 1, m ? m->ne[3] : 1, q->nb[1], q->nb[2], q->nb[3], k->nb[1], k->nb[2], k->nb[3], \
         v->nb[1], v->nb[2], v->nb[3], m ? m->nb[1] : 0, m ? m->nb[2] : 0, m ? m->nb[3] : 0, \
         rel->nb[0], rel->nb[1], rel->nb[2], rel->nb[3], rel->ne[3], sinks_s1, sinks_s2, \
-        k_pos_d, q_pos_d, kpos_s1, qpos_s1, causal)
+        k_pos_d, q_pos_d, kpos_s1, qpos_s1, causal, skip_masked_chunks)
 #define LAUNCH_BANDED_VEC_NR(DD, TK, TV) \
     switch (NR) { \
         case 1:  LAUNCH_BANDED_VEC_T(DD, 1, TK, TV); break; \
