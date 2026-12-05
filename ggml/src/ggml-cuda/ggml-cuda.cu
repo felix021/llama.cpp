@@ -1264,6 +1264,14 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+static void ggml_backend_cuda_managed_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    // Leave unused KV pages in host memory until the GPU accesses them.
+    memset(ctx->dev_ptr, value, buffer->size);
+}
+
 static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
     /* .free_buffer     = */ ggml_backend_cuda_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_cuda_buffer_get_base,
@@ -1285,6 +1293,7 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
 struct ggml_backend_cuda_buffer_type_context {
     int device;
     std::string name;
+    bool managed;
 };
 
 static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
@@ -1303,17 +1312,23 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     ggml_cuda_set_device(buft_ctx->device);
 
     void * dev_ptr;
-    cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+    cudaError_t err = buft_ctx->managed ? cudaMallocManaged(&dev_ptr, size) :
+        ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
-        GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: cudaMalloc failed: %s\n", __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
+        GGML_LOG_ERROR("%s: allocating %.2f MiB on %s failed: %s\n", __func__,
+                size / 1024.0 / 1024.0, buft_ctx->name.c_str(), cudaGetErrorString(err));
         return nullptr;
     }
 
     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
 
-    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+    auto iface = ggml_backend_cuda_buffer_interface;
+    if (buft_ctx->managed) {
+        iface.clear = ggml_backend_cuda_managed_buffer_clear;
+    }
+    return ggml_backend_buffer_init(buft, iface, ctx, size);
 }
 
 static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -1352,7 +1367,7 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface 
     /* .is_host             = */ NULL,
 };
 
-ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+static ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type_impl(int device, bool managed) {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
 
@@ -1360,22 +1375,27 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
         return nullptr;
     }
 
-    static ggml_backend_buffer_type ggml_backend_cuda_buffer_types[GGML_CUDA_MAX_DEVICES];
+    static ggml_backend_buffer_type ggml_backend_cuda_buffer_types[2][GGML_CUDA_MAX_DEVICES];
 
-    static bool ggml_backend_cuda_buffer_type_initialized = false;
+    static bool initialized[2] = {};
 
-    if (!ggml_backend_cuda_buffer_type_initialized) {
+    if (!initialized[managed]) {
         for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
-            ggml_backend_cuda_buffer_types[i] = {
+            ggml_backend_cuda_buffer_types[managed][i] = {
                 /* .iface    = */ ggml_backend_cuda_buffer_type_interface,
                 /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
-                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i)},
+                /* .context  = */ new ggml_backend_cuda_buffer_type_context{
+                    i, GGML_CUDA_NAME + std::to_string(i) + (managed ? "_Managed" : ""), managed},
             };
         }
-        ggml_backend_cuda_buffer_type_initialized = true;
+        initialized[managed] = true;
     }
 
-    return &ggml_backend_cuda_buffer_types[device];
+    return &ggml_backend_cuda_buffer_types[managed][device];
+}
+
+ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+    return ggml_backend_cuda_buffer_type_impl(device, false);
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -7050,6 +7070,16 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
     return ggml_backend_cuda_buffer_type(ctx->device);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_managed_buffer_type(ggml_backend_dev_t dev) {
+    auto * ctx = static_cast<ggml_backend_cuda_device_context *>(dev->context);
+    int supported = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&supported, cudaDevAttrConcurrentManagedAccess,
+                ggml_cuda_get_physical_device(ctx->device)));
+    return supported ? ggml_backend_cuda_buffer_type_impl(ctx->device, true) : nullptr;
+}
+#endif
+
 static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(ggml_backend_dev_t dev) {
     GGML_UNUSED(dev);
     if (!ggml_backend_cuda_host_buffer_supported()) {
@@ -7751,6 +7781,11 @@ static bool ggml_backend_cuda_supports_exact_q4_attn(ggml_backend_dev_t dev) {
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_dev_get_managed_buffer_type") == 0) {
+        return (void *)ggml_backend_cuda_device_get_managed_buffer_type;
+    }
+#endif
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

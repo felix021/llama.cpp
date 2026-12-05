@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -162,6 +163,11 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // Opt in to CUDA managed memory for a bounded number of full attention layers.
+    const char * managed_kv_env = std::getenv("LLAMA_CUDA_MANAGED_KV_LAYERS");
+    int managed_kv_layers = offload && !is_indexer && swa_type == LLAMA_SWA_TYPE_NONE && managed_kv_env
+        ? std::atoi(managed_kv_env) : 0;
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -216,6 +222,17 @@ llama_kv_cache::llama_kv_cache(
         if (offload) {
             auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
+            if (managed_kv_layers > 0) {
+                auto * reg = ggml_backend_dev_backend_reg(dev);
+                using get_buft_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+                auto get_buft = reg == nullptr ? nullptr : reinterpret_cast<get_buft_t>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_managed_buffer_type"));
+                if (auto * managed = get_buft ? get_buft(dev) : nullptr) {
+                    buft = managed;
+                    managed_kv_layers--;
+                    LLAMA_LOG_INFO("%s: layer %3u KV uses %s\n", __func__, il, ggml_backend_buft_name(buft));
+                }
+            }
 
             dev_name = ggml_backend_dev_name(dev);
         }
