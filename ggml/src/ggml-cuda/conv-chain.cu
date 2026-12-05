@@ -5,11 +5,12 @@
 
 #define CONV_CHAIN_BLOCK_SIZE 128
 
-// the longest per-sequence ubatch fused: decode, batched decode and speculative verify
-#define CONV_CHAIN_MAX_TOKENS 32
+// Tokens processed in each block when running the convolution in parallel along time.
+#define CONV_CHAIN_TOKEN_TILE 32
 
 struct conv_chain_params {
     const float * cur;     // [C, T*ns] contiguous
+    const float * halo;    // [C, n_conv - 1, tiles - 1, ns] when the output aliases cur
     const float * past;    // [n_conv - 1, C, ns], strides in floats
     int64_t       past_nb1;
     int64_t       past_nb2;
@@ -31,7 +32,19 @@ struct conv_chain_params {
     int           T;
 };
 
-template <int n_conv, bool has_dyn>
+template <int n_conv>
+static __global__ void conv_chain_copy_halo(const float * cur, float * halo, int C, int T) {
+    const int64_t index = int64_t(blockIdx.y)*blockDim.x + threadIdx.x;
+    const int halo_size = (n_conv - 1)*C;
+    if (index < halo_size) {
+        const int64_t seq = blockIdx.x;
+        const int64_t tile = blockIdx.z;
+        const int token = (tile + 1)*CONV_CHAIN_TOKEN_TILE - (n_conv - 1);
+        halo[(seq*gridDim.z + tile)*halo_size + index] = cur[(seq*T + token)*C + index];
+    }
+}
+
+template <int n_conv, bool has_dyn, bool tiled>
 static __global__ void conv_chain_f32(const conv_chain_params p) {
     ggml_cuda_pdl_lc();
     const int c = blockIdx.y*CONV_CHAIN_BLOCK_SIZE + threadIdx.x;
@@ -48,18 +61,30 @@ static __global__ void conv_chain_f32(const conv_chain_params p) {
         w[j] = p.w[c*p.w_nb1 + j];
     }
 
-    // xr[j] = column t + j of x; every input is read before the output of its token is written, so dst may be cur
-    float xr[n_conv];
-#pragma unroll
-    for (int j = 0; j < n_conv - 1; ++j) {
-        xr[j] = p.past[j + c*p.past_nb1 + s*p.past_nb2];
-    }
-
     const int64_t tok0 = int64_t(s)*p.T;
     const float * cur  = p.cur + tok0*p.C + c;
     float       * dst  = p.dst + tok0*p.C + c;
     char        * st   = p.st + c*p.st_ch + s*p.st_seq;
     const int     h    = has_dyn ? c / p.ch_per_head : 0;
+    const int     t0   = tiled ? int(blockIdx.z)*CONV_CHAIN_TOKEN_TILE : 0;
+    const int     t1   = tiled ? min(t0 + CONV_CHAIN_TOKEN_TILE, p.T) : p.T;
+
+    // Preserve the preceding tile's inputs when the convolution writes in place.
+    float xr[n_conv];
+    if (tiled && t0 != 0) {
+        const float * prev = p.halo
+            ? p.halo + ((int64_t(s)*(gridDim.z - 1) + blockIdx.z - 1)*(n_conv - 1))*p.C + c
+            : cur + int64_t(t0 - (n_conv - 1))*p.C;
+#pragma unroll
+        for (int j = 0; j < n_conv - 1; ++j) {
+            xr[j] = prev[int64_t(j)*p.C];
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < n_conv - 1; ++j) {
+            xr[j] = p.past[j + c*p.past_nb1 + s*p.past_nb2];
+        }
+    }
 
     auto store = [&](int slot) {
         float * d = (float *) (st + slot*p.st_slot);
@@ -69,7 +94,7 @@ static __global__ void conv_chain_f32(const conv_chain_params p) {
         }
     };
 
-    for (int t = 0; t < p.T; ++t) {
+    for (int t = t0; t < t1; ++t) {
         xr[n_conv - 1] = cur[int64_t(t)*p.C];
 
         // the window starting at column t
@@ -103,17 +128,40 @@ static __global__ void conv_chain_f32(const conv_chain_params p) {
         }
     }
     // the last window, the next tokens' history
-    store(0);
+    if (t1 == p.T) {
+        store(0);
+    }
+}
+
+template <int n_conv, bool has_dyn>
+static void conv_chain_launch(conv_chain_params p, int ns, ggml_backend_cuda_context & ctx) {
+    const auto channels = (p.C + CONV_CHAIN_BLOCK_SIZE - 1)/CONV_CHAIN_BLOCK_SIZE;
+    const auto threads = dim3(CONV_CHAIN_BLOCK_SIZE, 1, 1);
+    cudaStream_t stream = ctx.stream();
+    if (p.T > CONV_CHAIN_TOKEN_TILE) {
+        const auto tiles = (p.T + CONV_CHAIN_TOKEN_TILE - 1)/CONV_CHAIN_TOKEN_TILE;
+        ggml_cuda_pool_alloc<float> halo(ctx.pool());
+        if (p.cur == p.dst) {
+            const int halo_size = (n_conv - 1)*p.C;
+            halo.alloc(size_t(halo_size)*(tiles - 1)*ns);
+            const int copy_blocks = (halo_size + CONV_CHAIN_BLOCK_SIZE - 1)/CONV_CHAIN_BLOCK_SIZE;
+            conv_chain_copy_halo<n_conv><<<dim3(ns, copy_blocks, tiles - 1), threads, 0, stream>>>(p.cur, halo.get(), p.C, p.T);
+            p.halo = halo.get();
+        }
+        const auto lp = ggml_cuda_kernel_launch_params(dim3(ns, channels, tiles), threads, 0, stream);
+        ggml_cuda_kernel_launch(conv_chain_f32<n_conv, has_dyn, true>, lp, p);
+    } else {
+        const auto lp = ggml_cuda_kernel_launch_params(dim3(ns, channels, 1), threads, 0, stream);
+        ggml_cuda_kernel_launch(conv_chain_f32<n_conv, has_dyn, false>, lp, p);
+    }
 }
 
 template <int n_conv>
-static void conv_chain_launch(const conv_chain_params & p, int ns, bool has_dyn, cudaStream_t stream) {
-    const dim3 blocks(ns, (p.C + CONV_CHAIN_BLOCK_SIZE - 1)/CONV_CHAIN_BLOCK_SIZE, 1);
-    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(blocks, dim3(CONV_CHAIN_BLOCK_SIZE, 1, 1), 0, stream);
+static void conv_chain_launch(const conv_chain_params & p, int ns, bool has_dyn, ggml_backend_cuda_context & ctx) {
     if (has_dyn) {
-        ggml_cuda_kernel_launch(conv_chain_f32<n_conv, true>, lp, p);
+        conv_chain_launch<n_conv, true>(p, ns, ctx);
     } else {
-        ggml_cuda_kernel_launch(conv_chain_f32<n_conv, false>, lp, p);
+        conv_chain_launch<n_conv, false>(p, ns, ctx);
     }
 }
 
@@ -200,8 +248,14 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
     const int64_t C  = x->ne[1];
     const int64_t ns = x->ne[2];
     const int64_t T  = x->ne[0] - (nc - 1);
+    static const bool tiled_enabled = [] {
+        const char * value = getenv("GGML_CUDA_SHORT_CONV_PREFILL");
+        return value != nullptr && strcmp(value, "1") == 0;
+    }();
+    const bool tiled = T > CONV_CHAIN_TOKEN_TILE;
     if (ssm->src[0] != x || ssm->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || w->nb[0] != sizeof(float) ||
-        w->ne[1] != C || T < 1 || T > CONV_CHAIN_MAX_TOKENS || !(nc >= 2 && nc <= 5) || x->ne[3] != 1) {
+        w->ne[1] != C || T < 1 || !(nc >= 2 && nc <= 5) || x->ne[3] != 1 ||
+        (tiled && (!tiled_enabled || T > int64_t(CONV_CHAIN_TOKEN_TILE)*65535))) {
         return conv_chain_decline(__LINE__);
     }
 
@@ -356,7 +410,7 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
     if (conv_chain_overlap(scl, w) || conv_chain_overlap(st_dst, w)) {
         return conv_chain_decline(__LINE__);
     }
-    // dst may be cur (in place), nothing else may alias an output
+    // Exact in-place updates are supported. No partial alias may cross tiles.
     if ((scl->data != cur->data && conv_chain_overlap(scl, cur)) || conv_chain_overlap(scl, past) || conv_chain_overlap(scl, dyn) ||
         conv_chain_overlap(scl, st_dst) || conv_chain_overlap(st_dst, cur) || conv_chain_overlap(st_dst, past) ||
         conv_chain_overlap(st_dst, dyn)) {
@@ -396,12 +450,11 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         }
     }
 
-    cudaStream_t stream = ctx.stream();
     switch (nc) {
-        case 2: conv_chain_launch<2>(p, (int) ns, dyn_chain, stream); break;
-        case 3: conv_chain_launch<3>(p, (int) ns, dyn_chain, stream); break;
-        case 4: conv_chain_launch<4>(p, (int) ns, dyn_chain, stream); break;
-        case 5: conv_chain_launch<5>(p, (int) ns, dyn_chain, stream); break;
+        case 2: conv_chain_launch<2>(p, (int) ns, dyn_chain, ctx); break;
+        case 3: conv_chain_launch<3>(p, (int) ns, dyn_chain, ctx); break;
+        case 4: conv_chain_launch<4>(p, (int) ns, dyn_chain, ctx); break;
+        case 5: conv_chain_launch<5>(p, (int) ns, dyn_chain, ctx); break;
         default: GGML_ABORT("unreachable");
     }
     return i_last - i;
