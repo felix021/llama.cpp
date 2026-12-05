@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../../ggml/src/ggml-exact-batch.h"
 #include "../llama-memory-hybrid-iswa.h"
 
 #include <algorithm>
@@ -10,6 +11,46 @@ static constexpr int64_t n_kq_bias_max  = int64_t(1) << 29;
 static constexpr int64_t n_kq_chunk_max = 64;
 // ubatches up to this many tokens take the banded path over the padded n_kv
 static constexpr int64_t n_tokens_banded_min = 32;
+
+// Server checkpoints also produce small prompt tails. Keep their original arithmetic.
+static bool inkling2_verify_batch(int64_t n_tokens, int64_t n_outputs, uint32_t n_seq_max) {
+    static const int max_width = [] {
+        const char * env = getenv("LLAMA_INKLING_WIDE_EXACT_VERIFY");
+        return env && strcmp(env, "1") == 0 ? GGML_EXACT_BATCH_MAX : GGML_EXACT_BATCH_TILE;
+    }();
+    return n_seq_max == 1 && n_outputs == n_tokens && n_tokens >= 2 && n_tokens <= max_width;
+}
+
+static bool inkling2_batched_f32_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_INKLING_BATCH_F32");
+        return env && strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
+static bool inkling2_batch_vector_attention_enabled(ggml_backend_dev_t dev) {
+    static const bool enabled = [] {
+        const char * batch = getenv("LLAMA_INKLING_BATCH_VEC_ATTN");
+        const char * packed = getenv("GGML_CUDA_FA_Q4_INDEXED_BIAS");
+        return batch && strcmp(batch, "1") == 0 && packed && strcmp(packed, "1") == 0;
+    }();
+    if (!enabled || !dev) {
+        return false;
+    }
+    using supports_exact_q4_attn_t = bool (*)(ggml_backend_dev_t);
+    const auto supports = reinterpret_cast<supports_exact_q4_attn_t>(ggml_backend_reg_get_proc_address(
+        ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_supports_exact_q4_attn"));
+    return supports && supports(dev);
+}
+
+static bool inkling2_serial_attention(int64_t n_tokens, int64_t n_outputs, uint32_t n_seq_max) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_INKLING_SERIAL_ATTN");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return enabled && inkling2_verify_batch(n_tokens, n_outputs, n_seq_max);
+}
 
 // the banded attention takes the distances from the positions when the cells are not the positions
 // (several sequences in a unified cache, a wrapped SWA cache); LLAMA_INKLING_BANDED_POS=0 keeps those dense,
@@ -243,6 +284,26 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
     ggml_tensor * states   = all.states;
     ggml_tensor * states_t = all.states_t;
 
+    static const bool serial_mix = [] {
+        const char * env = getenv("LLAMA_INKLING_SERIAL_MIX");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    // Keep three-query attention eligible for CUDA's fused depth mix.
+    if (serial_mix && query->ne[1] != 3 && inkling2_verify_batch(n_tokens, n_outputs, cparams.n_seq_max)) {
+        ggml_tensor * mixed = nullptr;
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            ggml_tensor * s = ggml_view_3d(ctx0, states, states->ne[0], states->ne[1], 1,
+                    states->nb[1], states->nb[2], t*states->nb[2]);
+            ggml_tensor * st = ggml_view_3d(ctx0, states_t, states_t->ne[0], states_t->ne[1], 1,
+                    states_t->nb[1], states_t->nb[2], t*states_t->nb[2]);
+            ggml_tensor * scores = ggml_mul_mat(ctx0, s, query);
+            scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+            ggml_tensor * row = ggml_mul_mat(ctx0, scores, st);
+            mixed = mixed ? ggml_concat(ctx0, mixed, row, 2) : row;
+        }
+        return mixed;
+    }
+
     // one token: the query broadcasts as is
     ggml_tensor * queries = n_tokens == 1 ? query :
         ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
@@ -311,13 +372,42 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 // cur_norm and message_norm are cur and message RMS-normalized
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * cur_norm, ggml_tensor * message, ggml_tensor * message_norm,
         const loop_layer & loop, int ctrl) {
-    ggml_tensor * gate = ggml_concat(ctx0, cur_norm, message_norm, 0);
-    gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+    static const bool serial_control = [] {
+        const char * env = getenv("LLAMA_INKLING_SERIAL_CONTROL");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    const bool exact = serial_control && inkling2_verify_batch(n_tokens, n_outputs, cparams.n_seq_max);
+    const bool batch_f32 = exact && inkling2_batched_f32_enabled() && loras && loras->empty() &&
+        loop.ctrl_down[ctrl]->type == GGML_TYPE_F32 &&
+        loop.ctrl_gain[ctrl]->type == GGML_TYPE_F32 && loop.ctrl_forget[ctrl]->type == GGML_TYPE_F32;
+    const auto mul = [&](ggml_tensor * weight, ggml_tensor * input) {
+        ggml_tensor * out = build_lora_mm(weight, input);
+        if (batch_f32) {
+            out->flags |= GGML_TENSOR_FLAG_EXACT_BATCH;
+        }
+        return out;
+    };
+    const auto apply = [&](ggml_tensor * x, ggml_tensor * xn, ggml_tensor * msg, ggml_tensor * mn) {
+        ggml_tensor * gate = ggml_concat(ctx0, xn, mn, 0);
+        gate = mul(loop.ctrl_down[ctrl], gate);
 
-    ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
-    ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
+        ggml_tensor * gain   = ggml_tanh(ctx0, mul(loop.ctrl_gain[ctrl], gate));
+        ggml_tensor * forget = ggml_tanh(ctx0, mul(loop.ctrl_forget[ctrl], gate));
 
-    return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
+        return ggml_add(ctx0, ggml_sub(ctx0, x, ggml_mul(ctx0, forget, x)), ggml_mul(ctx0, gain, msg));
+    };
+    if (exact && !batch_f32) {
+        ggml_tensor * controlled = nullptr;
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            auto row = [&](ggml_tensor * x) {
+                return ggml_view_2d(ctx0, x, n_embd, 1, x->nb[1], t*x->nb[1]);
+            };
+            ggml_tensor * y = apply(row(cur), row(cur_norm), row(message), row(message_norm));
+            controlled = controlled ? ggml_concat(ctx0, controlled, y, 1) : y;
+        }
+        return controlled;
+    }
+    return apply(cur, cur_norm, message, message_norm);
 }
 
 bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
@@ -378,7 +468,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     decode_banded = n_tokens == 1 && cparams.n_seq_max == 1 && (tk == tv ?
         tk == GGML_TYPE_Q4_1 || tk == GGML_TYPE_Q5_0 || tk == GGML_TYPE_Q5_1 :
         tk == GGML_TYPE_Q8_0 && (tv == GGML_TYPE_Q4_0 || tv == GGML_TYPE_F16));
-    inp->banded     = cparams.flash_attn && (n_tokens > 1 || decode_banded);
+    inp->banded     = cparams.flash_attn && ((n_tokens > 1 && !inkling2_serial_attention(n_tokens, n_outputs, cparams.n_seq_max)) || decode_banded);
     inp->banded_pad = n_tokens <= n_tokens_banded_min;
     // the cells of several sequences, or of a wrapped cache, are not the positions: the banded attention then
     // takes the distances from the positions of the cells and the queries; disabled, those ubatches are dense
@@ -463,6 +553,21 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     const int64_t n_head_kv    = hparams.n_head_kv(il);
     const int64_t n_embd_head  = hparams.n_embd_head_k(il);
     const int64_t n_embd_k_gqa = n_embd_head*n_head_kv;
+    const bool serial_attention = inkling2_serial_attention(n_tokens, n_outputs, cparams.n_seq_max);
+    const bool batch_vector = [&] {
+        if (!serial_attention || !cparams.flash_attn || !cparams.offload_kqv ||
+                n_embd_head != 128 || hparams.n_embd_head_v(il) != 128 ||
+                hparams.attn_soft_cap || hparams.f_max_alibi_bias != 0.0f ||
+                !loras || !loras->empty() ||
+                !inkling2_batch_vector_attention_enabled(model.dev_layer(il))) {
+            return false;
+        }
+        const auto * cache = is_swa ? attn->mctx->get_swa() : attn->mctx->get_base();
+        const ggml_tensor * mask = (is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw);
+        const ggml_tensor * indices = (is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos);
+        return cache->type_k() == GGML_TYPE_Q4_0 && cache->type_v() == GGML_TYPE_Q4_0 &&
+            mask && mask->ne[3] == 1 && indices && indices->ne[0] % 256 == 0;
+    }();
 
     // the messages [LOOP_CTRL_COUNT, n_embd, n_tokens] as rows [n_embd, LOOP_CTRL_COUNT, n_tokens], and those rows
     // RMS-normalized once; the message of controller ctrl, [n_embd, n_tokens], is a view of either
@@ -482,6 +587,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     ggml_tensor * inputs[3] = {cur, cur, cur};
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query, il);
+        if (batch_vector && layer.attn_res_query->ne[1] == 3) {
+            mixed->flags |= GGML_TENSOR_FLAG_EXACT_BATCH;
+        }
         if (is_swa) {
             // one query, already contiguous
             inputs[0] = inputs[1] = inputs[2] = ggml_reshape_2d(ctx0, mixed, n_embd, n_tokens);
@@ -619,7 +727,31 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             }
         } else {
             // project before gathering: only the gathered bias is n_kv x n_tokens x n_head
-            ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+            ggml_tensor * bias = ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
+            ggml_tensor * table = nullptr;
+            static const bool flat_verify_bias = [] {
+                const char * env = getenv("LLAMA_INKLING_FLAT_VERIFY_BIAS");
+                return env && strcmp(env, "1") == 0 && getenv("NVIDIA_TF32_OVERRIDE") == nullptr;
+            }();
+            if (serial_attention) {
+                const bool can_merge = flat_verify_bias && batch_vector &&
+                    bias->type == GGML_TYPE_F32 && bias->ne[0] == 16 && bias->ne[1] == 1025 &&
+                    n_head == 24 && ggml_is_contiguous(Rcur);
+                for (int64_t t = 0; t < n_tokens;) {
+                    const int64_t remaining = n_tokens - t;
+                    // The merged GEMM matches the per-token reduction at widths 6 through 8.
+                    const int64_t width = can_merge && remaining >= 6 ?
+                        std::min<int64_t>(GGML_EXACT_BATCH_TILE, remaining) : 1;
+                    auto * queries = ggml_view_2d(ctx0, Rcur, Rcur->ne[0], n_head*width,
+                            Rcur->nb[1], t*Rcur->nb[2]);
+                    auto * values = ggml_mul_mat(ctx0, bias, queries);
+                    values = ggml_reshape_3d(ctx0, values, bias->ne[1], n_head, width);
+                    table = table ? ggml_concat(ctx0, table, values, 2) : values;
+                    t += width;
+                }
+            } else {
+                table = ggml_mul_mat(ctx0, bias, Rcur);
+            }
 
             // per-query sink t: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s)))
             table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
@@ -641,7 +773,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             // query rows per chunk over all streams: whole 64-row tiles in the budget, at most n_kq_chunk_max chunks
             const int64_t n_rows_all = std::max({ int64_t(64), n_kq_bias_max/(n_kv_max*n_head)/64*64,
                     GGML_PAD((n_tokens + n_kq_chunk_max - 1)/n_kq_chunk_max, 64) });
-            const int64_t n_rows_max = std::min(n_seq_tokens, (n_rows_all + n_stream - 1)/n_stream);
+            if (batch_vector) {
+                table->flags |= GGML_TENSOR_FLAG_EXACT_BATCH;
+            }
+            // In exact verification each row uses the single-query kernel, either in its own
+            // graph node or as a separate block in one launch.
+            const int64_t n_rows_max = serial_attention && !batch_vector ? 1 :
+                std::min(n_seq_tokens, (n_rows_all + n_stream - 1)/n_stream);
             if (n_rows_max == n_seq_tokens) {
                 cur = build_attn(inp,
                         nullptr, nullptr, nullptr,
@@ -700,6 +838,24 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
     cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
 
+    static const bool exact_router = [] {
+        const char * env = getenv("LLAMA_INKLING_SERIAL_ROUTER");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    ggml_tensor * route = nullptr;
+    if (exact_router && inkling2_verify_batch(n_tokens, n_outputs, cparams.n_seq_max)) {
+        if (inkling2_batched_f32_enabled() && loras && loras->empty() && layer.ffn_gate_inp->type == GGML_TYPE_F32) {
+            route = build_lora_mm(layer.ffn_gate_inp, cur);
+            route->flags |= GGML_TENSOR_FLAG_EXACT_BATCH;
+        } else {
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                ggml_tensor * row = ggml_view_2d(ctx0, cur, n_embd, 1, cur->nb[1], t*cur->nb[1]);
+                ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, row);
+                route = route ? ggml_concat(ctx0, route, logits, 1) : logits;
+            }
+        }
+        cb(route, "ffn_moe_logits", il);
+    }
     cur = build_moe_ffn(cur,
             layer.ffn_gate_inp,
             nullptr,
@@ -712,7 +868,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
             il,
-            nullptr,
+            route,
             layer.ffn_gate_up_exps);
 
     cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
@@ -753,6 +909,29 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+
+    static const bool exact_matmul = [] {
+        for (const char * name : {"GGML_CUDA_MMVQ_F32_BATCH", "GGML_CUDA_MOE_EXACT_BATCH"}) {
+            const char * env = getenv(name);
+            if (env && strcmp(env, "1") == 0) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    if (exact_matmul && (!cparams.embeddings || pooling_type == LLAMA_POOLING_TYPE_NONE) &&
+            inkling2_verify_batch(n_tokens, n_outputs, cparams.n_seq_max)) {
+        ggml_build_forward_expand(gf, cur);
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node->op == GGML_OP_MUL_MAT_ID ||
+                    (node->op == GGML_OP_MUL_MAT && (node->src[0]->type == GGML_TYPE_Q8_0 ||
+                        (node->src[0]->type == GGML_TYPE_BF16 && n_tokens > GGML_EXACT_BATCH_TILE) ||
+                        (node->src[0] == model.output && node->src[0]->type == GGML_TYPE_Q5_K)))) {
+                node->flags |= GGML_TENSOR_FLAG_EXACT_BATCH;
+            }
+        }
+    }
 }
 
 llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {

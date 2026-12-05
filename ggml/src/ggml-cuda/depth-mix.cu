@@ -1,6 +1,7 @@
 #include "depth-mix.cuh"
 #include "mmvf.cuh"
 #include "fwht.cuh"
+#include "mma.cuh"
 #include "ggml-backend-impl.h"
 
 #include <cstdio>
@@ -917,4 +918,107 @@ int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * 
         }
     }
     return depth_mix_try(ctx, cgraph, i, memory_ok, false);
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static constexpr int DEPTH_MIX_K2_WARPS = 4;
+static constexpr int DEPTH_MIX_K2_WIDTH = 2304;
+
+static __device__ __forceinline__ float depth_mix_to_tf32(float value) {
+#ifdef AMPERE_MMA_AVAILABLE
+    uint32_t bits;
+    asm("cvt.rn.tf32.f32 %0, %1;" : "=r"(bits) : "f"(value));
+    return __uint_as_float(bits);
+#else
+    GGML_UNUSED(value);
+    NO_DEVICE_CODE;
+    return 0.0f;
+#endif
+}
+
+static __global__ void depth_mix_k2_m4_tf32(const float * __restrict__ scores, const float * __restrict__ states,
+        float * __restrict__ out) {
+    using namespace ggml_cuda_mma;
+    constexpr int width = DEPTH_MIX_K2_WIDTH;
+    constexpr int col_tiles = width / 8;
+    const int tile_id = blockIdx.x * DEPTH_MIX_K2_WARPS + threadIdx.x / WARP_SIZE;
+    const int lane    = threadIdx.x % WARP_SIZE;
+    const int group   = lane / 4;
+    const int inner   = lane % 4;
+    const int col     = 8 * (tile_id % col_tiles);
+    const int token   = 4 * (tile_id / col_tiles);
+
+    // Pack four independent 4x2 * 2x8 products on the diagonal of the MMA's 16x8 left operand.
+    const int row_token = group / 4;
+    const int query = group % 4;
+    const int k = inner % 2;
+    const int col_token = inner / 2;
+    tile<8, 8, float> b{};
+    b.x[0] = depth_mix_to_tf32(states[2*((token + col_token)     * width + col + group) + k]);
+    b.x[1] = depth_mix_to_tf32(states[2*((token + col_token + 2) * width + col + group) + k]);
+
+    // Padding multiplies the other tokens' states by zero. Isolate non-finite states so
+    // 0 * Inf or 0 * NaN cannot propagate into a different token.
+    if (__any_sync(0xffffffff, !isfinite(b.x[0]) || !isfinite(b.x[1]))) {
+#pragma unroll 1
+        for (int offset = 0; offset < 4; ++offset) {
+            tile<16, 8, float> a{};
+            tile<8, 8, float> isolated{};
+            tile<16, 8, float> c{};
+            if (inner < 2) {
+                if (group < 4) {
+                    a.x[0] = depth_mix_to_tf32(scores[8*(token + offset) + 2*group + inner]);
+                }
+                isolated.x[0] = depth_mix_to_tf32(states[2*((token + offset)*width + col + group) + inner]);
+            }
+            mma(c, a, isolated);
+            if (group < 4) {
+                const int dst = 4*((token + offset)*width + col + 2*inner) + group;
+                out[dst]     = c.x[0];
+                out[dst + 4] = c.x[1];
+            }
+        }
+        return;
+    }
+
+    tile<16, 8, float> a{};
+    tile<16, 8, float> c{};
+    if (col_token == row_token) {
+        a.x[0] = depth_mix_to_tf32(scores[8*(token + row_token)     + 2*query + k]);
+        a.x[3] = depth_mix_to_tf32(scores[8*(token + row_token + 2) + 2*query + k]);
+    }
+    mma(c, a, b);
+
+    const int dst = 4*((token + row_token)*width + col + 2*inner) + query;
+    out[dst]             = c.x[0];
+    out[dst + 4]         = c.x[1];
+    out[dst + 8*width]   = c.x[2];
+    out[dst + 8*width+4] = c.x[3];
+}
+#endif
+
+bool ggml_cuda_try_depth_mix_k2_m4(ggml_backend_cuda_context & ctx, const ggml_tensor * scores,
+        const ggml_tensor * states, ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int64_t n_tokens = scores->ne[2];
+    // cuBLAS uses its TF32 GEMM for these shapes on SM120. Leave other shapes to cuBLAS,
+    // whose GEMV and pedantic paths can accumulate in a different order and precision.
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_BLACKWELL ||
+            (n_tokens != 1024 && n_tokens != 2048) ||
+            scores->type != GGML_TYPE_F32 || states->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            scores->ne[0] != 2 || scores->ne[1] != 4 || scores->ne[3] != 1 ||
+            states->ne[0] != 2 || states->ne[1] != DEPTH_MIX_K2_WIDTH || states->ne[2] != n_tokens || states->ne[3] != 1 ||
+            !ggml_is_contiguous(scores) || !ggml_is_contiguous(states) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    const int blocks = (n_tokens/4) * (DEPTH_MIX_K2_WIDTH/8) / DEPTH_MIX_K2_WARPS;
+    depth_mix_k2_m4_tf32<<<blocks, DEPTH_MIX_K2_WARPS*WARP_SIZE, 0, ctx.stream()>>>(
+            (const float *) scores->data, (const float *) states->data, (float *) dst->data);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, scores, states, dst);
+    return false;
+#endif
 }

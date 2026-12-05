@@ -5,6 +5,7 @@
 #include "build-info.h"
 #include "common.h"
 
+#include "../ggml/src/ggml-exact-batch.h"
 #include "../src/llama-ext.h"
 
 #include "fit.h"
@@ -1759,6 +1760,13 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    const char * wide = getenv("LLAMA_INKLING_WIDE_EXACT_VERIFY");
+    const auto & spec = params.speculative;
+    if (wide && strcmp(wide, "1") == 0 && spec.ngram_simple.size_m < GGML_EXACT_BATCH_MAX &&
+            std::find(spec.types.begin(), spec.types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) != spec.types.end()) {
+        // Keep the recurrent state of the last accepted token without replaying from a checkpoint.
+        cparams.n_rs_seq = std::max<uint32_t>(cparams.n_rs_seq, spec.ngram_simple.size_m);
+    }
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;

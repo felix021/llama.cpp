@@ -657,6 +657,95 @@ bool ggml_cuda_flash_attn_ext_banded_use_mma(const int device, const ggml_tensor
     return turing_mma_available(ggml_cuda_info().devices[device].cc);
 }
 
+static bool ggml_cuda_q4_indexed_bias_supported(int device, const ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_FA_Q4_INDEXED_BIAS");
+        return env && strcmp(env, "1") == 0;
+    }();
+    if (!enabled || ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_BLACKWELL) {
+        return false;
+    }
+
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * v = dst->src[2];
+    const ggml_tensor * m = dst->src[3];
+    float params[3];
+    memcpy(params, dst->op_params, sizeof(params));
+    if (q->ne[0] != 128 || k->ne[0] != 128 || v->ne[0] != 128 ||
+            (q->ne[1] != 1 && (!(dst->flags & GGML_TENSOR_FLAG_EXACT_BATCH) || q->ne[1] > GGML_EXACT_BATCH_MAX)) ||
+            q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
+            k->type != GGML_TYPE_Q4_0 || v->type != GGML_TYPE_Q4_0 ||
+            k->ne[1] != v->ne[1] || k->ne[1] % FATTN_KQ_STRIDE != 0 ||
+            k->ne[2] <= 0 || k->ne[2] != v->ne[2] || q->ne[2] % k->ne[2] != 0 ||
+            !m || m->type != GGML_TYPE_F16 || !ggml_is_contiguous(m) ||
+            dst->src[5] || params[1] != 0.0f || params[2] != 0.0f) {
+        return false;
+    }
+    return ggml_cuda_get_fattn_vec_case(q->ne[0], k->type, v->type) != nullptr;
+}
+
+static __global__ void ggml_cuda_pack_q4_indexed_bias(
+        const float * __restrict__ table, const int32_t * __restrict__ indices,
+        const half * __restrict__ mask, half * __restrict__ result, int nkv, int nrel, int nq) {
+    ggml_cuda_pdl_lc();
+    const int kv = blockIdx.x*blockDim.x + threadIdx.x;
+    const int head = blockIdx.y;
+    const int q = blockIdx.z;
+    const int64_t mask_index = int64_t(q)*nkv + kv;
+    ggml_cuda_pdl_sync();
+    if (kv < nkv) {
+        // Round to F16 before adding the mask, as in the dense graph.
+        const int64_t table_row = int64_t(q)*gridDim.y + head;
+        const half bias = __float2half_rn(table[table_row*nrel + indices[mask_index]]);
+        result[(int64_t(head)*nq + q)*nkv + kv] =
+            __float2half_rn(__fadd_rn(__half2float(bias), __half2float(mask[mask_index])));
+    }
+}
+
+static void ggml_cuda_flash_attn_ext_q4_indexed(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * table = dst->src[6];
+    const ggml_tensor * indices = dst->src[7];
+    const int64_t nkv = mask->ne[0];
+    const int64_t nhead = q->ne[2];
+    const int64_t nq = q->ne[1];
+    ggml_cuda_pool_alloc<half> packed(ctx.pool(), nkv*nhead*nq);
+    const dim3 grid((nkv + 255)/256, nhead, nq);
+    const ggml_cuda_kernel_launch_params lp(grid, dim3(256, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(ggml_cuda_pack_q4_indexed_bias, lp, (const float *) table->data, (const int32_t *) indices->data,
+        (const half *) mask->data, packed.get(), int(nkv), int(table->ne[0]), int(nq));
+    CUDA_CHECK(cudaGetLastError());
+
+    ggml_tensor dense = *mask;
+    dense.ne[2] = nhead;
+    dense.nb[3] = dense.nb[2]*nhead;
+    dense.data = packed.get();
+    ggml_tensor op = *dst;
+    op.src[3] = &dense;
+    ggml_flash_attn_ext_add_indexed_bias(&op, nullptr, nullptr);
+    if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
+        static const bool pairs = [] {
+            const char * env = getenv("GGML_CUDA_FA_Q4_VERIFY_PAIRS");
+            return env && strcmp(env, "1") == 0;
+        }();
+        if (pairs && nq > 1) {
+            // Share K and V loads between two queries while keeping the scalar KV partition.
+            constexpr int d = 128;
+            constexpr int nwarps = 4;
+            constexpr fattn_kernel_t scalar = flash_attn_ext_vec<d, 1, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, false>;
+            const fattn_kernel_t pair = ggml_cuda_fattn_vec_mask_skip_enabled() ?
+                flash_attn_ext_vec<d, 2, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, false, true, true> :
+                flash_attn_ext_vec<d, 2, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, false, false, true>;
+            launch_fattn<d, 2, 1, char, char>(ctx, &op, scalar, nwarps, 0, d, false, false, false, false,
+                WARP_SIZE, false, nullptr, nullptr, nullptr, pair, true);
+            return;
+        }
+    }
+    ggml_cuda_flash_attn_ext_vec(ctx, &op);
+}
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -664,7 +753,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 #endif// FLASH_ATTN_AVAILABLE
 
     if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
-        return BEST_FATTN_KERNEL_NONE;
+        return ggml_cuda_q4_indexed_bias_supported(device, dst) ? BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
     }
 
     const ggml_tensor * KQV   = dst;
@@ -931,7 +1020,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
-            ggml_cuda_flash_attn_ext_vec(ctx, dst);
+            if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
+                ggml_cuda_flash_attn_ext_q4_indexed(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext_vec(ctx, dst);
+            }
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);

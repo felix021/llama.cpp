@@ -2,6 +2,7 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "situ.cuh"
 
 #include <cstdint>
 
@@ -173,9 +174,28 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
-void ggml_cuda_mul_mat_q(
+// Keep the original tile positions so the launch can use the existing MMQ kernels.
+static __global__ void mmq_split_moe_tiles(
+        const ggml_cuda_mm_id_tile_spec * __restrict__ all,
+        ggml_cuda_mm_id_tile_spec * __restrict__ wide,
+        ggml_cuda_mm_id_tile_spec * __restrict__ narrow, int count, int width) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < count) {
+        const auto tile = all[i];
+        const int columns = tile.col_high - tile.col_low;
+        const bool short_tile = columns > 0 && columns <= width;
+        wide[i] = short_tile ? ggml_cuda_mm_id_tile_spec{} : tile;
+        if (short_tile) {
+            // Only the final nonempty tile of an expert can be narrower than J.
+            narrow[tile.expert] = tile;
+        }
+    }
+}
+
+static void ggml_cuda_mul_mat_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * situ_gate, const ggml_tensor * situ_up,
+        const ggml_cuda_situ_scales * situ_scales) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -382,6 +402,11 @@ void ggml_cuda_mul_mat_q(
                 quantize_mmq_fp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
                                         ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             }
+        } else if (situ_scales) {
+            GGML_ASSERT(!dedup_bcast);
+            quantize_mmq_situ_cuda((const float *) situ_gate->data, (const float *) situ_up->data, *situ_scales,
+                                    ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
+                                    situ_gate->nb[1]/sizeof(float), ne10_padded, ne11_flat, stream);
         } else if (dedup_bcast) {
             quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
                                     /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
@@ -406,7 +431,51 @@ void ggml_cuda_mul_mat_q(
         ne03, ne13, s03, s13, s3,
         ntj, J_best, fusion_device};
 
+    static const int moe_tail_width = [] {
+        const char * env = getenv("GGML_CUDA_MOE_TAIL_WIDTH");
+        return env ? atoi(env) : 0;
+    }();
+    if (!fusion && cc == GGML_CUDA_CC_BLACKWELL && prec_src1 == GGML_PREC_Q8 &&
+            ne12 >= 1024 && J_best == 128 && (moe_tail_width == 32 || moe_tail_width == 64)) {
+        const auto wide_config = ggml_cuda_mmq_get_config(src0->type, J_best, fallback, cc, prec_src1);
+        const auto tail_config = ggml_cuda_mmq_get_config(src0->type, moe_tail_width, fallback, cc, prec_src1);
+        const auto nsm = ggml_cuda_info().devices[id].nsm;
+        const auto unsplit = [&](const ggml_cuda_mmq_config & config, int column_tiles) {
+            const int64_t tiles = column_tiles*((ne01 + config.I - 1)/config.I);
+            const int64_t waves = (tiles + nsm - 1)/nsm;
+            return !config.stream_k || 100*tiles >= 90*nsm*waves;
+        };
+        // Keep the same K range and inner iterations, including the last partial K chunk.
+        if (tail_config.type != GGML_TYPE_COUNT && wide_config.K_vram == tail_config.K_vram &&
+                wide_config.sram_layout == tail_config.sram_layout &&
+                unsplit(wide_config, ntj) && unsplit(tail_config, ne02)) {
+            ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> split(ctx.pool(), ntj + ne02);
+            CUDA_CHECK(cudaMemsetAsync(split.get() + ntj, 0, ne02*sizeof(ggml_cuda_mm_id_tile_spec), stream));
+            mmq_split_moe_tiles<<<(ntj + 127)/128, 128, 0, stream>>>(
+                tile_spec.get(), split.get(), split.get() + ntj, ntj, moe_tail_width);
+            CUDA_CHECK(cudaGetLastError());
+            mmq_args staged = args;
+            staged.tile_spec = split.get();
+            ggml_cuda_mul_mat_q_switch_type(ctx, staged, stream, prec_src1);
+            staged.J_best = moe_tail_width;
+            staged.ntj = ne02;
+            staged.tile_spec += ntj;
+            ggml_cuda_mul_mat_q_switch_type(ctx, staged, stream, prec_src1);
+            return;
+        }
+    }
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+}
+
+void ggml_cuda_mul_mat_q(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion) {
+    ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, fusion, nullptr, nullptr, nullptr);
+}
+
+void ggml_cuda_mmq_situ(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * g, const ggml_tensor * u, const ggml_cuda_situ_scales & scales) {
+    ggml_cuda_mul_mat_q_impl(ctx, dst->src[0], dst->src[1], dst->src[2], dst, nullptr, g, u, &scales);
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

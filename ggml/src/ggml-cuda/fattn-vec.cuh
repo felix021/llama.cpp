@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
+#include "../ggml-exact-batch.h"
 
 static int ggml_cuda_fattn_vec_get_nthreads_host(const int cc) {
     return 128;
@@ -19,7 +20,8 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 // with has_rel the mask is the F16 mask that the relative bias in rel was added to (fattn_rel_bias)
 // with skip_masked a warp skips the 32 KV columns of an iteration when the mask is -inf in all of them for every query
 // column: their scores would be -inf, so the maximum, the sum and VKQ would come out unchanged (exp(-inf) == 0)
-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool has_rel, bool skip_masked> // D == head size
+template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool has_rel, bool skip_masked,
+         bool scalar_sink_order = false> // D == head size
 static __device__ __forceinline__ void flash_attn_ext_vec_impl(
         const float2 * Q_ptr,
         const char   * K_ptr,
@@ -435,14 +437,16 @@ static __device__ __forceinline__ void flash_attn_ext_vec_impl(
         ggml_cuda_syncwarp(); // Needed for KQ synchronization.
     }
 
-    if (sinks && blockIdx.y == 0) {
+    // Decode adds the sink to warp 0 before merging the warps.
+    if (sinks && blockIdx.y == 0 && (!scalar_sink_order || threadIdx.y == 0)) {
         const float sink = sinks[head];
 
+        constexpr int sink_stride = scalar_sink_order ? 1 : nwarps;
 #pragma unroll
-        for (int j0 = 0; j0 < ncols; j0 += nwarps) {
-            const int j = j0 + threadIdx.y;
+        for (int j0 = 0; j0 < ncols; j0 += sink_stride) {
+            const int j = scalar_sink_order ? j0 : j0 + threadIdx.y;
 
-            if (j0 + nwarps > ncols && j >= ncols) {
+            if (j0 + sink_stride > ncols && j >= ncols) {
                 break;
             }
 
@@ -590,7 +594,8 @@ static __device__ __forceinline__ void flash_attn_ext_vec_impl(
 #endif // FLASH_ATTN_AVAILABLE
 }
 
-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool skip_masked = false> // D == head size
+template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool skip_masked = false,
+         bool scalar_sink_order = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const float2 * Q_ptr,
@@ -615,7 +620,7 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33) {
-    flash_attn_ext_vec_impl<D, ncols, type_K, type_V, use_logit_softcap, false, skip_masked>(
+    flash_attn_ext_vec_impl<D, ncols, type_K, type_V, use_logit_softcap, false, skip_masked, scalar_sink_order>(
         Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne01, ne02, ne03, s01, s02, s03, ne10, ne11, ne12, ne13, s11, s12, s13, s21, s22, s23, ne31, ne32, ne33, s31, s32, s33, fattn_rel_bias{});
 }
 
@@ -678,14 +683,17 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
+    const bool independent_queries = cols_per_block == 1 && dst->src[0]->ne[1] > 1 &&
+        (dst->flags & GGML_TENSOR_FLAG_EXACT_BATCH);
     // the skipping variant runs with the split of the kernel without it
     if (ggml_cuda_fattn_vec_mask_skip_enabled()) {
         fattn_kernel_t exec_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true>;
         launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false,
-            WARP_SIZE, false, nullptr, nullptr, nullptr, exec_kernel);
+            WARP_SIZE, false, nullptr, nullptr, nullptr, exec_kernel, independent_queries);
         return;
     }
-    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
+    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false,
+            WARP_SIZE, false, nullptr, nullptr, nullptr, nullptr, independent_queries);
 }
 
 template <int D, ggml_type type_K, ggml_type type_V>
@@ -696,7 +704,7 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-    if (Q->ne[1] == 1) {
+    if (Q->ne[1] == 1 || (dst->flags & GGML_TENSOR_FLAG_EXACT_BATCH)) {
         constexpr int cols_per_block = 1;
         if (logit_softcap == 0.0f) {
             constexpr bool use_logit_softcap = false;

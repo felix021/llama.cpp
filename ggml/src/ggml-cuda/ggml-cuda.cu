@@ -1,5 +1,6 @@
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
+#include "ggml-exact-batch.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
@@ -2074,6 +2075,24 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     const int64_t r2 = ne12/ne02;
     const int64_t r3 = ne13/ne03;
 
+    if constexpr (compute_type == GGML_TYPE_F32) {
+        static const bool flatten_rel_bias = ggml_cuda_env_flag("GGML_CUDA_FLAT_REL_BIAS") &&
+            getenv("NVIDIA_TF32_OVERRIDE") == nullptr;
+        // Inkling's relative-bias table is shared across tokens. Consecutive
+        // head matrices can use a single GEMM with the same k=16 TF32 reduction.
+        if (flatten_rel_bias && cc == GGML_CUDA_CC_BLACKWELL && !f32_pedantic &&
+                src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+                ne00 == 16 && ne01 == 1024 && ne02 == 1 && ne03 == 1 && ne11 == 24 &&
+                (ne12 == 1024 || ne12 == 2048) && ne13 == 1 &&
+                s12 == ne11*s11 && nbd2 == ne1*nb1) {
+            CUBLAS_CHECK(cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                ne01, ne11*ne12, ne10,
+                (const float *) alpha, src0_ptr, s01, src1_ptr, s11,
+                (const float *) beta, dst_ddf, ldc));
+            return;
+        }
+    }
+
     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
     //     probably because the internal kernel selection logic is suboptimal.
@@ -2215,6 +2234,13 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     // a scoped pedantic request overrides the process-wide compute type, for F32 weights only
     if (src0->type == GGML_TYPE_F32 && prec_acc == GGML_PREC_F32_PEDANTIC) {
         compute_type = GGML_TYPE_F32;
+    }
+
+    static const bool depth_mix_tf32 = ggml_cuda_env_flag("GGML_CUDA_DEPTH_MIX_TF32") &&
+        getenv("NVIDIA_TF32_OVERRIDE") == nullptr;
+    if (depth_mix_tf32 && compute_type == GGML_TYPE_F32 && prec_acc != GGML_PREC_F32_PEDANTIC &&
+            ggml_cuda_try_depth_mix_k2_m4(ctx, src0, src1, dst)) {
+        return;
     }
 
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
@@ -2545,6 +2571,17 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
     return turing_mma_available(ggml_cuda_info().devices[device].cc);
 }
 
+static bool ggml_cuda_is_wide_exact_moe(const ggml_tensor * dst, int cc) {
+    if (dst->op != GGML_OP_MUL_MAT_ID || !(dst->flags & GGML_TENSOR_FLAG_EXACT_BATCH) ||
+            cc != GGML_CUDA_CC_BLACKWELL ||
+            dst->ne[2] <= GGML_EXACT_BATCH_TILE || dst->ne[2] > GGML_EXACT_BATCH_MAX) {
+        return false;
+    }
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_MOE_EXACT_BATCH");
+    return enabled && ggml_is_quantized(dst->src[0]->type) && dst->src[0]->ne[3] == 1 && dst->ne[3] == 1 &&
+        dst->src[1]->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+}
+
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu,
         const ggml_tensor * up_scale = nullptr, const ggml_tensor * gate_scale = nullptr) {
     // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
@@ -2569,6 +2606,9 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
 
     // For MUL_MAT_ID: the MMVQ/MMQ choice of ggml_cuda_mul_mat_id, with the nominal tiles of all experts (the per-expert token counts are only known on the GPU).
     const bool    is_id     = up->op == GGML_OP_MUL_MAT_ID;
+    if (ggml_cuda_is_wide_exact_moe(up, cc) || ggml_cuda_is_wide_exact_moe(gate, cc)) {
+        return false;
+    }
     const int64_t ncols     = is_id ? y->ne[2]    : y->ne[1];
     const int64_t nchannels = is_id ? x_up->ne[2] : y->ne[2]*y->ne[3];
     const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
@@ -2606,7 +2646,34 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool f32_pedantic = src0->type == GGML_TYPE_F32 &&
         ggml_prec(dst->op_params[0]) == GGML_PREC_F32_PEDANTIC;
 
-    if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
+    if (cc == GGML_CUDA_CC_BLACKWELL && (dst->flags & GGML_TENSOR_FLAG_EXACT_BATCH) &&
+            ne11 > GGML_EXACT_BATCH_TILE && ne11 <= GGML_EXACT_BATCH_MAX &&
+            ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_matrix(dst) &&
+            ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 ||
+                src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q5_K)) {
+        // The activation cache keeps tensor pointers after the operation.
+        const bool cache_enabled = ctx.src1_cache.enabled;
+        ctx.src1_cache.enabled = false;
+        for (int64_t first = 0; first < ne11; first += GGML_EXACT_BATCH_TILE) {
+            const int64_t width = std::min<int64_t>(GGML_EXACT_BATCH_TILE, ne11 - first);
+            ggml_tensor in = *src1;
+            ggml_tensor out = *dst;
+            in.ne[1] = out.ne[1] = width;
+            in.nb[2] = in.nb[3] = width*in.nb[1];
+            out.nb[2] = out.nb[3] = width*out.nb[1];
+            in.data = (char *) in.data + first*in.nb[1];
+            out.data = (char *) out.data + first*out.nb[1];
+            out.src[1] = &in;
+            ggml_cuda_mul_mat(ctx, src0, &in, &out);
+        }
+        ctx.src1_cache.enabled = cache_enabled;
+        return;
+    }
+
+    const bool exact_f32_batch = src0->type == GGML_TYPE_F32 && cc == GGML_CUDA_CC_BLACKWELL &&
+        (dst->flags & GGML_TENSOR_FLAG_EXACT_BATCH) && ne11 >= 2 && ne11 <= GGML_EXACT_BATCH_TILE;
+    if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, exact_f32_batch ? 1 : ne11)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
@@ -2633,12 +2700,15 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
-    // one column of Q8_0 against F32 activations, without quantizing src1 to q8_1
-    if (!use_mmq_few && ggml_cuda_should_use_mmvq_f32(src0, src1, dst, cc)) {
+    // Q8_0 against F32 activations, without quantizing src1 to q8_1.
+    // Opt-in multi-column MMVQ uses the same arithmetic as single-column decode.
+    if ((!use_mmq_few || ne11 > 1) && ggml_cuda_should_use_mmvq_f32(src0, src1, dst, cc)) {
         ggml_cuda_mul_mat_vec_q_f32(ctx, src0, src1, dst);
         return;
     }
-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    const bool exact_q5_batch = src0->type == GGML_TYPE_Q5_K && (dst->flags & GGML_TENSOR_FLAG_EXACT_BATCH) &&
+        ne11 >= 5 && ne11 <= GGML_EXACT_BATCH_TILE && cc == GGML_CUDA_CC_BLACKWELL;
+    if (exact_q5_batch || (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11))) {
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
         return;
     }
@@ -2668,6 +2738,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
 
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return true;
+    }
+
+    if (ggml_cuda_is_wide_exact_moe(dst, cc)) {
+        return false;
     }
 
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
@@ -2712,6 +2786,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const bool f32_pedantic = src0->type == GGML_TYPE_F32 &&
         ggml_prec(dst->op_params[0]) == GGML_PREC_F32_PEDANTIC;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+
+    if (ggml_cuda_is_wide_exact_moe(dst, cc)) {
+        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
+        return;
+    }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
@@ -4376,15 +4455,37 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         g->nb[2] != g->nb[1]*g->ne[1] || u->nb[2] != u->nb[1]*u->ne[1] || g->ne[3] != 1 || !ggml_is_contiguous(nd[9])) {
         return 0;
     }
-    float scales[8];
-    memcpy(scales + 0, nd[0]->op_params, 2*sizeof(float));
-    memcpy(scales + 2, nd[2]->op_params, 2*sizeof(float));
-    memcpy(scales + 4, nd[6]->op_params, 2*sizeof(float));
-    memcpy(scales + 6, nd[8]->op_params, 2*sizeof(float));
+    const ggml_cuda_situ_scales scales = {
+        ggml_get_op_params_f32(nd[0], 0), ggml_get_op_params_f32(nd[0], 1),
+        ggml_get_op_params_f32(nd[2], 0), ggml_get_op_params_f32(nd[2], 1),
+        ggml_get_op_params_f32(nd[6], 0), ggml_get_op_params_f32(nd[6], 1),
+        ggml_get_op_params_f32(nd[8], 0), ggml_get_op_params_f32(nd[8], 1),
+    };
 
     // the u view reads the gate_up product outside the chain, so it is checked here and left out of the subgraph test
     if (ggml_node_get_use_count(cgraph, i + 5) != 1) {
         return 0;
+    }
+    static const bool quantize_situ = ggml_cuda_env_flag("GGML_CUDA_MOE_QUANTIZE_SITU");
+    if (quantize_situ && i + n < cgraph->n_nodes && g->ne[0] % 4 == 0 && g->ne[1] > 1 && g->ne[2] >= 256 &&
+            g->nb[1] % sizeof(float4) == 0 && ggml_cuda_is_aligned(g, sizeof(float4)) && ggml_cuda_is_aligned(u, sizeof(float4))) {
+        ggml_tensor * down = nd[n];
+        const ggml_tensor * weight = down->src[0];
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (down->op == GGML_OP_MUL_MAT_ID && down->type == GGML_TYPE_F32 && down->src[1] == nd[n - 1] &&
+                weight->type != GGML_TYPE_NVFP4 && weight->type != GGML_TYPE_MXFP4 &&
+                ggml_cuda_should_use_mmq(weight->type, cc, g->ne[2], weight->ne[2])) {
+            const int idxs[] = { i, i + 1, i + 2, i + 3, i + 4, i + 6, i + 7, i + 8, i + 9, i + n };
+            const ggml_op chain[] = { ops[0], ops[1], ops[2], ops[3], ops[4], ops[6], ops[7], ops[8], ops[9], GGML_OP_MUL_MAT_ID };
+            const int out = i + n;
+            // The quantization kernel reads g/u before the matrix multiplication writes down
+            // on the same stream. Only the final node needs to pass the overlap check.
+            if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 10, chain, &out, 1) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, out, 1, &out, 1)) {
+                ggml_cuda_mmq_situ(*cuda_ctx, down, g, u, scales);
+                return n;
+            }
+        }
     }
     const int idxs[9]   = { i, i + 1, i + 2, i + 3, i + 4, i + 6, i + 7, i + 8, i + 9 };
     const ggml_op ops9[9] = { ops[0], ops[1], ops[2], ops[3], ops[4], ops[6], ops[7], ops[8], ops[9] };
@@ -6272,6 +6373,28 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
         for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_tensor * node = cgraph->nodes[i];
+            if (node->op == GGML_OP_MUL_MAT && (node->flags & GGML_TENSOR_FLAG_EXACT_BATCH) &&
+                    node->src[0]->op == GGML_OP_SOFT_MAX && node->src[1]->op == GGML_OP_CONCAT) {
+                ggml_tensor * scores = node->src[0]->src[0];
+                ggml_tensor * states = scores->src[0];
+                if (scores->op == GGML_OP_MUL_MAT && states->op == GGML_OP_CONCAT &&
+                        states->ne[1] % 2 == 0 && states->src[1]->op == GGML_OP_RMS_NORM) {
+                    ggml_tensor * norm = states->src[1];
+                    ggml_tensor * cur = norm->src[0];
+                    if (cur->op == GGML_OP_RESHAPE) {
+                        cur = cur->src[0];
+                    }
+                    // Fused depth mix reads these inputs after the separate ops would release them.
+                    for (ggml_tensor * t : { states->src[0], node->src[1]->src[0], norm }) {
+                        params->add_alloc_dep(params->user_data, t, node);
+                    }
+                    if (cur->op == GGML_OP_ADD) {
+                        params->add_alloc_dep(params->user_data, cur->src[0], node);
+                        params->add_alloc_dep(params->user_data, cur->src[1], node);
+                    }
+                }
+            }
             // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
             if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
                 ggml_tensor * glu  = cgraph->nodes[i + 2];
@@ -7616,6 +7739,16 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+static bool ggml_backend_cuda_supports_exact_q4_attn(ggml_backend_dev_t dev) {
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q4_0_Q4_0
+    const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
+    return ggml_cuda_info().devices[ctx->device].cc == GGML_CUDA_CC_BLACKWELL;
+#else
+    GGML_UNUSED(dev);
+    return false;
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -7643,6 +7776,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_diffusion_sample") == 0) {
         return (void *)ggml_cuda_diffusion_sample;
+    }
+    if (strcmp(name, "ggml_backend_cuda_supports_exact_q4_attn") == 0) {
+        return (void *)ggml_backend_cuda_supports_exact_q4_attn;
     }
     return nullptr;
 }

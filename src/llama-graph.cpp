@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "../ggml/src/ggml-exact-batch.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -3402,9 +3403,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
         if (bias_table) {
+            cur->flags |= bias_table->flags & GGML_TENSOR_FLAG_EXACT_BATCH;
             ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, bias_indices);
             auto * dev = model.dev_layer(il);
             if ((!cparams.offload_kqv && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) || !ggml_backend_dev_supports_op(dev, cur)) {
+                GGML_ASSERT(!(cur->flags & GGML_TENSOR_FLAG_EXACT_BATCH) && "exact batched attention requires the CUDA vector backend");
                 // Keep ordinary flash attention on the layer device.
                 ggml_flash_attn_ext_add_indexed_bias(cur, nullptr, nullptr);
                 cur->src[3] = dense_bias_mask();

@@ -1,7 +1,9 @@
 #include "mmvq.cuh"
+#include "../ggml-exact-batch.h"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "mmvq-wide.cuh"
 
 #include <cstdint>
 #include <type_traits>
@@ -719,8 +721,8 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
-__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool single_column_partition = false>
+__launch_bounds__(calc_nwarps(type, single_column_partition ? 1 : ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -737,8 +739,8 @@ static __global__ void mul_mat_vec_q(
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
-    constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    constexpr int nwarps = calc_nwarps(type, single_column_partition ? 1 : ncols_dst, table_id, small_k, halve_iters);
+    constexpr int rows_per_cuda_block = calc_rows_per_block(type, single_column_partition ? 1 : ncols_dst, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
@@ -761,9 +763,9 @@ static __global__ void mul_mat_vec_q(
     uint32_t sample_dst;
 
     ggml_cuda_pdl_sync();
-    channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
-    channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
+    channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst + sample_dst*ids_stride] : fastdiv(channel_dst, channel_ratio);
+    channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
 
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
@@ -1236,6 +1238,52 @@ static void mul_mat_vec_q_moe_launch(
 #undef MMVQ_MOE_LAUNCH
 }
 
+template <int cols>
+static __device__ __forceinline__ void q5_vocab_accumulate(
+        const block_q5_K * x, const block_q8_1 * y, uint32_t stride_col_y, int block, int lane, float (&sum)[cols]) {
+#pragma unroll
+    for (int col = 0; col < cols; ++col) {
+        sum[col] += vec_dot_q5_K_q8_1(x, y + col*stride_col_y + block*(QK_K/QK8_1), block, 2*lane);
+    }
+}
+
+template <int cols>
+static __global__ void mul_mat_vec_q5_vocab_warp(
+        const block_q5_K * __restrict__ x, const block_q8_1 * __restrict__ y, float * __restrict__ z,
+        uint32_t stride_row_x, uint32_t stride_col_y, uint32_t stride_col_dst) {
+    constexpr int warp = ggml_cuda_get_physical_warp_size();
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    const int lane = threadIdx.x;
+    const int sublane = lane % (warp/2);
+    const int block = lane / (warp/2);
+    ggml_cuda_pdl_sync();
+    const block_q5_K * weights = x + int64_t(row)*stride_row_x;
+    float sum[cols] = {};
+
+    // The scalar block used four warps. Warp zero accumulates the ninth K block
+    // before adding the other three warps' partials, in order, in each lane.
+    q5_vocab_accumulate(weights, y, stride_col_y, block, sublane, sum);
+    if (block == 0) {
+        q5_vocab_accumulate(weights, y, stride_col_y, 8, sublane, sum);
+    }
+    for (int part = 1; part < 4; ++part) {
+        float partial[cols] = {};
+        q5_vocab_accumulate(weights, y, stride_col_y, 2*part + block, sublane, partial);
+#pragma unroll
+        for (int col = 0; col < cols; ++col) {
+            sum[col] += partial[col];
+        }
+    }
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int col = 0; col < cols; ++col) {
+        const float result = warp_reduce_sum(sum[col]);
+        if (lane == 0) {
+            z[col*stride_col_dst + row] = result;
+        }
+    }
+}
+
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1244,7 +1292,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int nchannels_x, const int nchannels_y, const int nchannels_dst,
         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const int ids_stride, cudaStream_t stream) {
+        const int ids_stride, cudaStream_t stream, bool exact_q5_batch = false) {
 
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
     GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
@@ -1326,6 +1374,48 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
         return idle * 8 <= iters_wide * 2;
     };
+
+    if constexpr (type == GGML_TYPE_Q5_K) {
+        if (exact_q5_batch) {
+            static const bool vocab_warp_enabled = [] {
+                const char * env = getenv("GGML_CUDA_Q5_VOCAB_WARP");
+                return env && strcmp(env, "1") == 0;
+            }();
+            constexpr int rows_per_cta = 4;
+            const bool vocab_warp = vocab_warp_enabled && warp_size == 32 && ncols_x == 9*QK_K &&
+                nrows_x % rows_per_cta == 0 && nchannels_x == 1 && nchannels_dst == 1 && nsamples_x == 1 && nsamples_dst == 1;
+            const auto launch = [&](auto width_tag, auto small_tag) {
+                constexpr int columns = decltype(width_tag)::value;
+                constexpr bool small = decltype(small_tag)::value;
+                if (vocab_warp) {
+                    const ggml_cuda_kernel_launch_params lp(dim3(nrows_x/rows_per_cta, 1, 1), dim3(warp_size, rows_per_cta, 1), 0, stream);
+                    ggml_cuda_kernel_launch(mul_mat_vec_q5_vocab_warp<columns>, lp,
+                        (const block_q5_K *) vx, (const block_q8_1 *) vy, dst, stride_row_x, stride_col_y, stride_col_dst);
+                    return;
+                }
+                const auto dims = calc_launch_params<type>(1, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, small);
+                const ggml_cuda_kernel_launch_params lp(dims.first, dims.second, 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q<type, columns, false, small, false, true>, lp,
+                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+            };
+            const auto launch_for_width = [&](auto width_tag) {
+                if (should_use_small_k(1)) {
+                    launch(width_tag, std::true_type{});
+                } else {
+                    launch(width_tag, std::false_type{});
+                }
+            };
+            switch (ncols_dst) {
+                case 5: launch_for_width(std::integral_constant<int, 5>{}); return;
+                case 6: launch_for_width(std::integral_constant<int, 6>{}); return;
+                case 7: launch_for_width(std::integral_constant<int, 7>{}); return;
+                case 8: launch_for_width(std::integral_constant<int, 8>{}); return;
+                default: GGML_ABORT("invalid exact Q5 batch size");
+            }
+        }
+    }
 
     if (has_ids && ncols_dst > 1) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
@@ -1436,7 +1526,7 @@ static void mul_mat_vec_q_switch_type(
         const int nchannels_x, const int nchannels_y, const int nchannels_dst,
         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const int ids_stride, cudaStream_t stream) {
+        const int ids_stride, cudaStream_t stream, bool exact_q5_batch = false) {
     switch (type_x) {
         case GGML_TYPE_Q1_0:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q1_0>
@@ -1514,7 +1604,7 @@ static void mul_mat_vec_q_switch_type(
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q5_K>
                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, exact_q5_batch);
             break;
         case GGML_TYPE_Q6_K:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q6_K>
@@ -1619,7 +1709,14 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
-    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
+    static const bool exact_moe_enabled = [] {
+        const char * v = getenv("GGML_CUDA_MOE_EXACT_BATCH");
+        return v != nullptr && strcmp(v, "1") == 0;
+    }();
+    // Put token rows on grid.z and run the single-token dot and reduction for each row.
+    const bool exact_moe_batch = exact_moe_enabled && (dst->flags & GGML_TENSOR_FLAG_EXACT_BATCH) &&
+        ids && !fusion && ne2 >= 2 && ne2 <= GGML_EXACT_BATCH_MAX && ne03 == 1 && ne3 == 1;
+    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE || exact_moe_batch);
 
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
@@ -1721,7 +1818,10 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t s13 = ne12*s12;
 
     // For MUL_MAT_ID the memory layout is different than for MUL_MAT:
-    const int64_t ncols_dst          = ids ? ne2  : ne1;
+    const bool exact_q5_batch = !ids && !fusion && src0->type == GGML_TYPE_Q5_K &&
+        (dst->flags & GGML_TENSOR_FLAG_EXACT_BATCH) && ne1 >= 5 && ne1 <= GGML_EXACT_BATCH_TILE &&
+        ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_BLACKWELL;
+    const int64_t ncols_dst          = exact_moe_batch ? 1 : ids ? ne2 : ne1;
     const int64_t nchannels_y        = ids ? ne11 : ne12;
     const int64_t nchannels_dst      = ids ? ne1  : ne2;
     const int64_t stride_col_dst     = ids ? s2   : s1;
@@ -1730,12 +1830,28 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+    static const bool wide_expert_reuse = [] {
+        const char * env = getenv("GGML_CUDA_MOE_WIDE_REUSE");
+        return env && strcmp(env, "1") == 0;
+    }();
+    if (wide_expert_reuse && exact_moe_batch && ne2 >= 24 &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_BLACKWELL &&
+            ne1 == wide_expert_top_k && ne02 == wide_expert_count && ne0 == wide_expert_rows &&
+            (ne11 == 1 || ne11 == wide_expert_top_k) &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+            ((ne00 == 1152 && src0->type == GGML_TYPE_IQ4_NL) ||
+             (ne00 == 2304 && (src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S)))) {
+        mmvq_launch_wide_experts(ctx, src0->type, src0->data,
+                (const block_q8_1 *) src1_q8_1, ids_d, ids_stride, ne2, ne11, s11, dst_d);
+        return;
+    }
 
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
-        ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+        ne03, exact_moe_batch ? ne2 : ne3, s03, exact_moe_batch ? s12 : s13,
+        exact_moe_batch ? s2 : s3, ids_stride, stream, exact_q5_batch);
 }
 
 void ggml_cuda_op_mul_mat_vec_q(

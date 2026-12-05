@@ -1340,7 +1340,7 @@ void launch_fattn(
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
     const int warp_size = WARP_SIZE, const bool async_kv_preload = false,
     const ggml_tensor * rel_mask = nullptr, const fattn_rel_bias * rel_bias = nullptr, fattn_rel_kernel_t rel_kernel = nullptr,
-    fattn_kernel_t exec_kernel = nullptr
+    fattn_kernel_t exec_kernel = nullptr, const bool split_queries_independently = false
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1580,10 +1580,12 @@ void launch_fattn(
         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
         // Test whether parallel_blocks can be set to a higher value for better efficiency.
         const int blocks_per_wave = nsm * max_blocks_per_sm;
+        // Keep the same KV partitions as separate one-query launches.
+        const int tiles_for_split = split_queries_independently ? ntiles_dst / ntiles_x : ntiles_dst;
         int nwaves_best = 0;
         int efficiency_percent_best = 0;
         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
-            const int nblocks_total = ntiles_dst * parallel_blocks_test;
+            const int nblocks_total = tiles_for_split * parallel_blocks_test;
             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
 

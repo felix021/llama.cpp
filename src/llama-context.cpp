@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "../ggml/src/ggml-exact-batch.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -3058,6 +3059,15 @@ void llama_context::output_reorder() {
 
 uint32_t llama_context::graph_max_nodes() const {
     uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
+    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+        const char * serial_control = getenv("LLAMA_INKLING_SERIAL_CONTROL");
+        if (serial_control && strcmp(serial_control, "1") == 0) {
+            // Extra per-token views and operations in the experimental verifier.
+            const char * wide = getenv("LLAMA_INKLING_WIDE_EXACT_VERIFY");
+            const int width = wide && strcmp(wide, "1") == 0 ? GGML_EXACT_BATCH_MAX : GGML_EXACT_BATCH_TILE;
+            res += 64u*(width - 1)*model.hparams.n_layer_all;
+        }
+    }
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }

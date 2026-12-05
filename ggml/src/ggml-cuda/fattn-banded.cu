@@ -1278,14 +1278,23 @@ static __device__ __forceinline__ void fattn_banded_mma_store_tile_q_step(half *
     }
 }
 
-template<int D, int NW, ggml_type type_kv = GGML_TYPE_F16>
+template<int D, bool swizzle>
+static __device__ __forceinline__ half * fattn_banded_mma_tile_ptr(half * tile, int row, int col) {
+    if constexpr (swizzle) {
+        // Reserve a different group of four banks for each row of an 8x8 FP16 load.
+        return tile + row*D + (col ^ ((row & 7)*8));
+    } else {
+        return tile + row*(D + 8) + col;
+    }
+}
+
+template<int D, int NW, ggml_type type_kv = GGML_TYPE_F16, bool swizzle = false>
 static __device__ __forceinline__ void fattn_banded_mma_load_tile(
         half * __restrict__ tile, const char * __restrict__ src, const uint64_t nb1, const int64_t kv0, const int64_t n_kv) {
     if constexpr (type_kv != GGML_TYPE_F16) {
         fattn_banded_mma_load_tile_q<D, NW, type_kv>(tile, src, nb1, kv0, n_kv);
         return;
     }
-    constexpr int stride   = D + 8;
     constexpr int chunks   = D/8;
     constexpr int nthreads = NW*WARP_SIZE;
 #pragma unroll
@@ -1293,7 +1302,7 @@ static __device__ __forceinline__ void fattn_banded_mma_load_tile(
         const int c   = c0 + threadIdx.x;
         const int row = c / chunks;
         const int col = (c % chunks)*8;
-        half * dst = tile + row*stride + col;
+        half * dst = fattn_banded_mma_tile_ptr<D, swizzle>(tile, row, col);
         if (kv0 + row < n_kv) {
             const char * s = src + uint64_t(kv0 + row)*nb1 + uint64_t(col)*sizeof(half);
 #ifdef CP_ASYNC_AVAILABLE
@@ -1356,8 +1365,8 @@ static __global__ void flash_attn_ext_banded_mma_tile_flags(
     }
 }
 
-template<int D, int NW, ggml_type type_kv>
-__launch_bounds__(NW*WARP_SIZE, 1)
+template<int D, int NW, ggml_type type_kv, typename index_t = int64_t>
+__launch_bounds__(NW*WARP_SIZE, sizeof(index_t) == 4 ? 3 : 1)
 static __global__ void flash_attn_ext_banded_mma(
         const char * __restrict__ q,
         const char * __restrict__ k,
@@ -1370,15 +1379,15 @@ static __global__ void flash_attn_ext_banded_mma(
         float      * __restrict__ part,
         float scale,
         int type_rel,
-        int64_t n_q,
-        int64_t n_kv,
-        int64_t n_head_q,
-        int64_t n_head_kv,
-        int64_t n_chunks,
-        int64_t tiles_per_chunk,
-        int64_t rel_extent,
-        int64_t mask_ne2,
-        int64_t mask_ne3,
+        index_t n_q,
+        index_t n_kv,
+        index_t n_head_q,
+        index_t n_head_kv,
+        index_t n_chunks,
+        index_t tiles_per_chunk,
+        index_t rel_extent,
+        index_t mask_ne2,
+        index_t mask_ne3,
         uint64_t q_nb1,
         uint64_t q_nb2,
         uint64_t q_nb3,
@@ -1395,7 +1404,7 @@ static __global__ void flash_attn_ext_banded_mma(
         uint64_t r_nb1,
         uint64_t r_nb2,
         uint64_t r_nb3,
-        int64_t rel_ne3,
+        index_t rel_ne3,
         int64_t sinks_s1,
         int64_t sinks_s2,
         const int32_t * __restrict__ k_pos,
@@ -1404,10 +1413,12 @@ static __global__ void flash_attn_ext_banded_mma(
         int64_t qpos_s1,
         const int causal) {
 #ifdef FATTN_BANDED_MMA_AVAILABLE
+    constexpr bool swizzle = sizeof(index_t) == 4;
     static_assert(D == 64 || D == 128, "banded FA supports head dimensions 64 and 128");
     constexpr int BK     = fattn_banded_mma_bk;
     constexpr int BQ     = NW*16;
-    constexpr int stride = D + 8; // padding keeps ldmatrix bank-conflict free
+    constexpr int stride = swizzle ? D : D + 8;
+    static_assert(!swizzle || type_kv == GGML_TYPE_F16, "only F16 tile loads use the swizzle");
     constexpr int ND     = D/8;
     constexpr int NK     = D/16;
 
@@ -1419,25 +1430,25 @@ static __global__ void flash_attn_ext_banded_mma(
     const int g    = lane / 4;
     const int t    = lane % 4;
 
-    const int64_t n_qt = (n_q + BQ - 1)/BQ;
-    const int64_t qt   = int64_t(blockIdx.x) / n_chunks;
-    const int64_t ic   = int64_t(blockIdx.x) % n_chunks;
-    const int64_t ih   = blockIdx.y;
-    const int64_t ib   = blockIdx.z;
-    const int64_t ih_kv = ih / (n_head_q / n_head_kv);
+    const index_t n_qt = (n_q + BQ - 1)/BQ;
+    const index_t qt   = index_t(blockIdx.x) / n_chunks;
+    const index_t ic   = index_t(blockIdx.x) % n_chunks;
+    const index_t ih   = blockIdx.y;
+    const index_t ib   = blockIdx.z;
+    const index_t ih_kv = ih / (n_head_q / n_head_kv);
 
-    const int64_t n_kt     = (n_kv + BK - 1)/BK;
-    const int64_t kt_begin = ic*tiles_per_chunk;
-    int64_t       kt_end   = kt_begin + tiles_per_chunk < n_kt ? kt_begin + tiles_per_chunk : n_kt;
+    const index_t n_kt     = (n_kv + BK - 1)/BK;
+    const index_t kt_begin = ic*tiles_per_chunk;
+    index_t       kt_end   = kt_begin + tiles_per_chunk < n_kt ? kt_begin + tiles_per_chunk : n_kt;
 
-    const int64_t iq_w = qt*BQ + warp*16;
-    const int64_t iq_r[2] = {iq_w + g, iq_w + g + 8};
-    const int64_t q_offset = n_kv - n_q;
+    const index_t iq_w = qt*BQ + warp*16;
+    const index_t iq_r[2] = {iq_w + g, iq_w + g + 8};
+    const index_t q_offset = n_kv - n_q;
 
     // causal without a mask and with cell distances: the tiles after the last cell the last query of this block sees
     // are masked whole, skip them (with positions the cells are not in order)
     if (causal && !k_pos) {
-        const int64_t last = ((qt + 1)*BQ < n_q ? (qt + 1)*BQ : n_q) - 1 + q_offset;
+        const index_t last = ((qt + 1)*BQ < n_q ? (qt + 1)*BQ : n_q) - 1 + q_offset;
         kt_end = last < 0 ? kt_begin : (last/BK + 1 < kt_end ? last/BK + 1 : kt_end);
     }
 
@@ -1478,7 +1489,7 @@ static __global__ void flash_attn_ext_banded_mma(
     float row_max[2] = {-INFINITY, -INFINITY};
     float row_sum[2] = {0.0f, 0.0f};
 
-    auto next_tile = [&](int64_t kt) {
+    auto next_tile = [&](index_t kt) {
         if (f_base) {
             while (kt < kt_end && f_base[kt] == 0) {
                 ++kt;
@@ -1487,10 +1498,10 @@ static __global__ void flash_attn_ext_banded_mma(
         return kt;
     };
 
-    int64_t kt = next_tile(kt_begin);
+    index_t kt = next_tile(kt_begin);
     if (kt < kt_end) {
-        fattn_banded_mma_load_tile<D, NW, type_kv>(K_s, k_base, k_nb1, kt*BK, n_kv);
-        fattn_banded_mma_load_tile<D, NW, type_kv>(V_s, v_base, v_nb1, kt*BK, n_kv);
+        fattn_banded_mma_load_tile<D, NW, type_kv, swizzle>(K_s, k_base, k_nb1, kt*BK, n_kv);
+        fattn_banded_mma_load_tile<D, NW, type_kv, swizzle>(V_s, v_base, v_nb1, kt*BK, n_kv);
     }
     // quantized K/V: the tiles after the first are loaded into registers one step ahead (see fattn_banded_mma_issue_tile_q).
     // Head size 128 only: at 64 the extra registers cost more than the overlap gains (B200, prefill batch), so it keeps the one-step load.
@@ -1503,7 +1514,7 @@ static __global__ void flash_attn_ext_banded_mma(
     GGML_UNUSED(v_pending);
 
     while (kt < kt_end) {
-        const int64_t kv0  = kt*BK;
+        const index_t kv0  = kt*BK;
         const int     flag = f_base ? f_base[kt] : 1;
 
         fattn_banded_mma_wait<1>(); // K tile landed, V may still be in flight
@@ -1523,7 +1534,8 @@ static __global__ void flash_attn_ext_banded_mma(
             for (int j = 0; j < BK/8; j += 2) {
                 const int mi = lane / 8;
                 uint32_t b[4];
-                fattn_banded_ldmatrix_x4(b, K_s + ((j + mi/2)*8 + lane % 8)*stride + kk*16 + (mi % 2)*8);
+                fattn_banded_ldmatrix_x4(b, fattn_banded_mma_tile_ptr<D, swizzle>(
+                        K_s, (j + mi/2)*8 + lane % 8, kk*16 + (mi % 2)*8));
                 fattn_banded_mma_16816(S[j + 0], Q_a[kk][0], Q_a[kk][1], Q_a[kk][2], Q_a[kk][3], b[0], b[1]);
                 fattn_banded_mma_16816(S[j + 1], Q_a[kk][0], Q_a[kk][1], Q_a[kk][2], Q_a[kk][3], b[2], b[3]);
             }
@@ -1536,36 +1548,50 @@ static __global__ void flash_attn_ext_banded_mma(
             }
         }
 
-        const int64_t dist_hi = iq_w + 15 + q_offset - kv0;
-        const int64_t dist_lo = iq_w + q_offset - (kv0 + BK - 1);
+        const index_t dist_hi = iq_w + 15 + q_offset - kv0;
+        const index_t dist_lo = iq_w + q_offset - (kv0 + BK - 1);
         // with positions the band is not a cell range: test every element
         const bool in_band = kp || (dist_hi >= 0 && dist_lo < rel_extent);
 
+        // An old, fully visible tile has no relative bias or mask to apply.
+        const bool scale_only = !in_band && (!causal || dist_lo >= 0) && flag == 1 &&
+            iq_w + 15 < n_q && kv0 + BK <= n_kv;
+        if (scale_only) {
 #pragma unroll
-        for (int j = 0; j < BK/8; ++j) {
+            for (int j = 0; j < BK/8; ++j) {
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int     r  = e / 2;
-                const int64_t ik = kv0 + j*8 + 2*t + (e % 2);
-                float s = S[j][e]*scale;
-                if (ik >= n_kv) {
-                    s = -INFINITY;
-                } else if (iq_r[r] < n_q) {
-                    if (in_band || causal) {
-                        const int64_t dist = fattn_banded_dist(kp, qp, iq_r[r], ik, q_offset);
-                        if (in_band && dist >= 0 && dist < rel_extent) {
-                            s += fattn_banded_load(r_base + uint64_t(dist)*r_nb0 + uint64_t(iq_r[r])*r_nb2, type_rel);
-                        }
-                        // causal without a mask: the cells after the query (and the empty ones, with positions)
-                        if (causal && dist < 0) {
-                            s = -INFINITY;
-                        }
-                    }
-                    if (flag == 2) {
-                        s += __half2float(*(const half *) (m_base + uint64_t(iq_r[r])*m_nb1 + uint64_t(ik)*sizeof(half)));
-                    }
+                for (int e = 0; e < 4; ++e) {
+                    S[j][e] *= scale;
                 }
-                S[j][e] = s;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < BK/8; ++j) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int     r  = e / 2;
+                    const index_t ik = kv0 + j*8 + 2*t + (e % 2);
+                    float s = S[j][e]*scale;
+                    if (ik >= n_kv) {
+                        s = -INFINITY;
+                    } else if (iq_r[r] < n_q) {
+                        if (in_band || causal) {
+                            const int64_t dist = kp ? fattn_banded_dist(kp, qp, iq_r[r], ik, q_offset) :
+                                    iq_r[r] + q_offset - ik;
+                            if (in_band && dist >= 0 && dist < rel_extent) {
+                                s += fattn_banded_load(r_base + uint64_t(dist)*r_nb0 + uint64_t(iq_r[r])*r_nb2, type_rel);
+                            }
+                            // causal without a mask: the cells after the query (and the empty ones, with positions)
+                            if (causal && dist < 0) {
+                                s = -INFINITY;
+                            }
+                        }
+                        if (flag == 2) {
+                            s += __half2float(*(const half *) (m_base + uint64_t(iq_r[r])*m_nb1 + uint64_t(ik)*sizeof(half)));
+                        }
+                    }
+                    S[j][e] = s;
+                }
             }
         }
 
@@ -1608,13 +1634,13 @@ static __global__ void flash_attn_ext_banded_mma(
         }
 
         __syncthreads();
-        const int64_t kt_next = next_tile(kt + 1);
+        const index_t kt_next = next_tile(kt + 1);
         if constexpr (q_ahead) {
             if (kt_next < kt_end) {
                 fattn_banded_mma_issue_tile_q<D, NW, type_kv>(kq, k_base, k_nb1, kt_next*BK, n_kv);
             }
         } else if (kt_next < kt_end) {
-            fattn_banded_mma_load_tile<D, NW, type_kv>(K_s, k_base, k_nb1, kt_next*BK, n_kv);
+            fattn_banded_mma_load_tile<D, NW, type_kv, swizzle>(K_s, k_base, k_nb1, kt_next*BK, n_kv);
             fattn_banded_mma_wait<1>(); // V tile of this iteration landed
         } else {
             fattn_banded_mma_wait<0>();
@@ -1627,7 +1653,8 @@ static __global__ void flash_attn_ext_banded_mma(
             for (int n = 0; n < ND; n += 2) {
                 const int mi = lane / 8;
                 uint32_t b[4];
-                fattn_banded_ldmatrix_x4_trans(b, V_s + (s*16 + (mi % 2)*8 + lane % 8)*stride + (n + mi/2)*8);
+                fattn_banded_ldmatrix_x4_trans(b, fattn_banded_mma_tile_ptr<D, swizzle>(
+                        V_s, s*16 + (mi % 2)*8 + lane % 8, (n + mi/2)*8));
                 fattn_banded_mma_16816(O[n + 0], P_a[2*s][0], P_a[2*s][1], P_a[2*s + 1][0], P_a[2*s + 1][1], b[0], b[1]);
                 fattn_banded_mma_16816(O[n + 1], P_a[2*s][0], P_a[2*s][1], P_a[2*s + 1][0], P_a[2*s + 1][1], b[2], b[3]);
             }
@@ -1646,7 +1673,7 @@ static __global__ void flash_attn_ext_banded_mma(
                 fattn_banded_mma_issue_tile_q<D, NW, type_kv>(vq, v_base, v_nb1, kt_next*BK, n_kv);
             }
         } else if (kt_next < kt_end) {
-            fattn_banded_mma_load_tile<D, NW, type_kv>(V_s, v_base, v_nb1, kt_next*BK, n_kv);
+            fattn_banded_mma_load_tile<D, NW, type_kv, swizzle>(V_s, v_base, v_nb1, kt_next*BK, n_kv);
         }
         kt = kt_next;
     }
@@ -1659,11 +1686,11 @@ static __global__ void flash_attn_ext_banded_mma(
 
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
-        const int64_t iq = iq_r[r];
+        const index_t iq = iq_r[r];
         if (iq >= n_q) {
             continue;
         }
-        const int64_t row = (ib*n_q + iq)*n_head_q + ih;
+        const int64_t row = (int64_t(ib)*n_q + iq)*n_head_q + ih;
         if (n_chunks == 1) {
             float m   = row_max[r];
             float sum = row_sum[r];
@@ -1967,8 +1994,8 @@ static void fattn_banded_mma_launch(ggml_backend_cuda_context & ctx, ggml_tensor
     const int64_t qpos_s1 = q_pos && q_pos->ne[1] > 1 ? q_pos->ne[0] : 0;
 
     const dim3 blocks(n_qt*n_chunks, q->ne[2], q->ne[3]);
-#define LAUNCH_BANDED_MMA_T(DD, NW, T) \
-    flash_attn_ext_banded_mma<DD, NW, T><<<blocks, NW*WARP_SIZE, 0, stream>>>( \
+#define LAUNCH_BANDED_MMA_T(DD, NW, T, INDEX) \
+    flash_attn_ext_banded_mma<DD, NW, T, INDEX><<<blocks, NW*WARP_SIZE, 0, stream>>>( \
         (const char *) q->data, k_data, v_data, m ? (const char *) m->data : nullptr, m ? flags.get() : nullptr, \
         (const char *) rel->data, n_chunks == 1 ? sinks_d : nullptr, (float *) dst->data, part.get(), \
         scale, rel->type, n_q, n_kv, q->ne[2], k->ne[2], n_chunks, tiles_per_chunk, rel_extent, \
@@ -1979,9 +2006,9 @@ static void fattn_banded_mma_launch(ggml_backend_cuda_context & ctx, ggml_tensor
         k_pos_d, q_pos_d, kpos_s1, qpos_s1, causal)
 #define LAUNCH_BANDED_MMA(DD, NW) \
     switch (type_kv) { \
-        case GGML_TYPE_Q8_0: LAUNCH_BANDED_MMA_T(DD, NW, GGML_TYPE_Q8_0); break; \
-        case GGML_TYPE_Q4_0: LAUNCH_BANDED_MMA_T(DD, NW, GGML_TYPE_Q4_0); break; \
-        default:             LAUNCH_BANDED_MMA_T(DD, NW, GGML_TYPE_F16);  break; \
+        case GGML_TYPE_Q8_0: LAUNCH_BANDED_MMA_T(DD, NW, GGML_TYPE_Q8_0, int64_t); break; \
+        case GGML_TYPE_Q4_0: LAUNCH_BANDED_MMA_T(DD, NW, GGML_TYPE_Q4_0, int64_t); break; \
+        default:             LAUNCH_BANDED_MMA_T(DD, NW, GGML_TYPE_F16, int64_t);  break; \
     }
 #define LAUNCH_BANDED_MMA_NW(DD) \
     switch (nw) { \
@@ -1989,7 +2016,19 @@ static void fattn_banded_mma_launch(ggml_backend_cuda_context & ctx, ggml_tensor
         case 2:  LAUNCH_BANDED_MMA(DD, 2); break; \
         default: LAUNCH_BANDED_MMA(DD, 1); break; \
     }
-    if (D == 64) {
+    static const bool compact_smem = [] {
+        const char * env = getenv("GGML_CUDA_BANDED_COMPACT_SMEM");
+        return env && strcmp(env, "1") == 0;
+    }();
+    // Three resident blocks with 32 KiB each on SM120. Use narrow tile
+    // counters within the supported limits and keep the original split-K.
+    const auto cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (compact_smem && cc == GGML_CUDA_CC_BLACKWELL && D == 128 && nw == 4 && type_kv == GGML_TYPE_F16 &&
+            n_kv <= (1 << 20) && n_q <= (1 << 20) && rel_extent <= INT32_MAX &&
+            (!m || (m->ne[2] <= INT32_MAX && m->ne[3] <= INT32_MAX)) &&
+            rel->ne[3] <= INT32_MAX) {
+        LAUNCH_BANDED_MMA_T(128, 4, GGML_TYPE_F16, int32_t);
+    } else if (D == 64) {
         LAUNCH_BANDED_MMA_NW(64);
     } else {
         LAUNCH_BANDED_MMA_NW(128);

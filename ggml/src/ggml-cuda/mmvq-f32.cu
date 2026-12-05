@@ -1,4 +1,5 @@
 #include "mmvq-f32.cuh"
+#include "../ggml-exact-batch.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -15,7 +16,7 @@ static __device__ __forceinline__ float mmvq_f32_i8(const uint32_t w, const int 
 }
 
 // prefetch: src0 is a weight (no earlier kernel writes it), so its loads are issued before the PDL wait on src1
-template <int rows_per_block, bool prefetch>
+template <int rows_per_block, bool prefetch, int nvec>
 __launch_bounds__(MMVQ_F32_NWARPS*WARP_SIZE, 1)
 static __global__ void mul_mat_vec_q8_0_f32(
         const char * vx, const float * y, float * dst, const int nblocks, const int64_t stride_row, const int nrows) {
@@ -53,48 +54,61 @@ static __global__ void mul_mat_vec_q8_0_f32(
     }
 #undef MMVQ_F32_LOAD
 
-    float sum[rows_per_block] = {0.0f};
+    float sum[nvec][rows_per_block] = {};
 #pragma unroll
     for (int it = 0; it < MMVQ_F32_MAX_ITERS; ++it) {
         const int kb = kb0 + it*(nthreads/4);
         if (kb < nblocks) {
-            const float4 * y4 = (const float4 *) (y + kb*QK8_0 + 8*part);
-            const float4 a = y4[0];
-            const float4 b = y4[1];
 #pragma unroll
             for (int r = 0; r < rows_per_block; ++r) {
-                float p = mmvq_f32_i8(q[r][it].x, 0)*a.x;
-                p = fmaf(mmvq_f32_i8(q[r][it].x, 1), a.y, p);
-                p = fmaf(mmvq_f32_i8(q[r][it].x, 2), a.z, p);
-                p = fmaf(mmvq_f32_i8(q[r][it].x, 3), a.w, p);
-                p = fmaf(mmvq_f32_i8(q[r][it].y, 0), b.x, p);
-                p = fmaf(mmvq_f32_i8(q[r][it].y, 1), b.y, p);
-                p = fmaf(mmvq_f32_i8(q[r][it].y, 2), b.z, p);
-                p = fmaf(mmvq_f32_i8(q[r][it].y, 3), b.w, p);
-                sum[r] = fmaf(d[r][it], p, sum[r]);
+                const uint2 qr = q[r][it];
+                const float w[8] = {
+                    mmvq_f32_i8(qr.x, 0), mmvq_f32_i8(qr.x, 1), mmvq_f32_i8(qr.x, 2), mmvq_f32_i8(qr.x, 3),
+                    mmvq_f32_i8(qr.y, 0), mmvq_f32_i8(qr.y, 1), mmvq_f32_i8(qr.y, 2), mmvq_f32_i8(qr.y, 3),
+                };
+#pragma unroll
+                for (int c = 0; c < nvec; ++c) {
+                    const float4 * y4 = (const float4 *) (y + (c*nblocks + kb)*QK8_0 + 8*part);
+                    const float4 a = y4[0];
+                    const float4 b = y4[1];
+                    float p = w[0]*a.x;
+                    p = fmaf(w[1], a.y, p);
+                    p = fmaf(w[2], a.z, p);
+                    p = fmaf(w[3], a.w, p);
+                    p = fmaf(w[4], b.x, p);
+                    p = fmaf(w[5], b.y, p);
+                    p = fmaf(w[6], b.z, p);
+                    p = fmaf(w[7], b.w, p);
+                    sum[c][r] = fmaf(d[r][it], p, sum[c][r]);
+                }
             }
         }
     }
     ggml_cuda_pdl_lc();
 
-    __shared__ float partial[rows_per_block][MMVQ_F32_NWARPS];
+    __shared__ float partial[nvec][rows_per_block][MMVQ_F32_NWARPS];
     const int warp = tid / WARP_SIZE;
     const int lane = tid % WARP_SIZE;
 #pragma unroll
-    for (int r = 0; r < rows_per_block; ++r) {
-        sum[r] = warp_reduce_sum(sum[r]);
-        if (lane == 0) {
-            partial[r][warp] = sum[r];
+    for (int c = 0; c < nvec; ++c) {
+#pragma unroll
+        for (int r = 0; r < rows_per_block; ++r) {
+            const float v = warp_reduce_sum(sum[c][r]);
+            if (lane == 0) {
+                partial[c][r][warp] = v;
+            }
         }
     }
     __syncthreads();
-    if (tid < rows_per_block && row0 + tid < nrows) {
+    const int col = tid / rows_per_block;
+    const int row = tid % rows_per_block;
+    if (col < nvec && row0 + row < nrows) {
         float v = 0.0f;
 #pragma unroll
         for (int w = 0; w < MMVQ_F32_NWARPS; ++w) {
-            v += partial[tid][w];
+            v += partial[col][row][w];
         }
-        dst[row0 + tid] = v;
+        dst[col*nrows + row0 + row] = v;
     }
 }
 
@@ -103,11 +117,16 @@ bool ggml_cuda_should_use_mmvq_f32(const ggml_tensor * src0, const ggml_tensor *
         const char * v = getenv("GGML_CUDA_DISABLE_MMVQ_F32_ACT");
         return v != nullptr && strcmp(v, "0") != 0;
     }();
+    static const bool batch_enabled = [] {
+        const char * v = getenv("GGML_CUDA_MMVQ_F32_BATCH");
+        return v != nullptr && strcmp(v, "1") == 0;
+    }();
     if (disabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 1000) {
         return false;
     }
     return src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        (src1->ne[1] == 1 || (batch_enabled && (dst->flags & GGML_TENSOR_FLAG_EXACT_BATCH) && src1->ne[1] >= 2 && src1->ne[1] <= GGML_EXACT_BATCH_TILE)) &&
+        src1->ne[2] == 1 && src1->ne[3] == 1 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
         src0->ne[0] % QK8_0 == 0 && src0->ne[0] <= MMVQ_F32_MAX_NCOLS && src0->ne[0] == src1->ne[0] &&
         src0->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) && src0->nb[1] % 2 == 0 && (uintptr_t) src0->data % 2 == 0 &&
         ggml_is_contiguous(src1) && (uintptr_t) src1->data % 16 == 0 && ggml_is_contiguous(dst);
@@ -124,16 +143,28 @@ void ggml_cuda_mul_mat_vec_q_f32(ggml_backend_cuda_context & ctx, const ggml_ten
     float       * d = (float *) dst->data;
     cudaStream_t  stream = ctx.stream();
 
-#define MMVQ_F32_LAUNCH(RPB) do { \
+    // Each block reuses its Q8_0 weights over every input column.
+#define MMVQ_F32_LAUNCH(RPB, NV) do { \
         const ggml_cuda_kernel_launch_params lp(dim3((nrows + RPB - 1)/RPB, 1, 1), dim3(MMVQ_F32_NWARPS*WARP_SIZE, 1, 1), 0, stream); \
-        if (prefetch) { ggml_cuda_kernel_launch(mul_mat_vec_q8_0_f32<RPB, true>,  lp, x, y, d, nblocks, (int64_t) src0->nb[1], nrows); } \
-        else          { ggml_cuda_kernel_launch(mul_mat_vec_q8_0_f32<RPB, false>, lp, x, y, d, nblocks, (int64_t) src0->nb[1], nrows); } \
+        if (prefetch) { ggml_cuda_kernel_launch(mul_mat_vec_q8_0_f32<RPB, true,  NV>, lp, x, y, d, nblocks, (int64_t) src0->nb[1], nrows); } \
+        else          { ggml_cuda_kernel_launch(mul_mat_vec_q8_0_f32<RPB, false, NV>, lp, x, y, d, nblocks, (int64_t) src0->nb[1], nrows); } \
     } while (0)
     // two rows per block share the activation loads once that still leaves several blocks per SM
-    if (nrows >= 2*4*nsm) {
-        MMVQ_F32_LAUNCH(2);
-    } else {
-        MMVQ_F32_LAUNCH(1);
+#define MMVQ_F32_LAUNCH_COLS(NV) do { \
+        if (nrows >= 2*4*nsm) { MMVQ_F32_LAUNCH(2, NV); } \
+        else                 { MMVQ_F32_LAUNCH(1, NV); } \
+    } while (0)
+    switch (src1->ne[1]) {
+        case 1: MMVQ_F32_LAUNCH_COLS(1); break;
+        case 2: MMVQ_F32_LAUNCH_COLS(2); break;
+        case 3: MMVQ_F32_LAUNCH_COLS(3); break;
+        case 4: MMVQ_F32_LAUNCH_COLS(4); break;
+        case 5: MMVQ_F32_LAUNCH_COLS(5); break;
+        case 6: MMVQ_F32_LAUNCH_COLS(6); break;
+        case 7: MMVQ_F32_LAUNCH_COLS(7); break;
+        case 8: MMVQ_F32_LAUNCH_COLS(8); break;
+        default: GGML_ABORT("unsupported MMVQ F32 batch size");
     }
+#undef MMVQ_F32_LAUNCH_COLS
 #undef MMVQ_F32_LAUNCH
 }
