@@ -4951,6 +4951,34 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         return nullptr;
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11000
+    static const int l2_fetch_granularity = [] {
+        const char * value = getenv("GGML_CUDA_L2_FETCH_GRANULARITY");
+        if (value == nullptr) {
+            return 0;
+        }
+        char * end = nullptr;
+        const long bytes = std::strtol(value, &end, 10);
+        if (end == value || *end != '\0' || bytes < 0 || bytes > 128) {
+            GGML_LOG_WARN("GGML_CUDA_L2_FETCH_GRANULARITY must be between 0 and 128 bytes\n");
+            return 0;
+        }
+        return int(bytes);
+    }();
+    if (l2_fetch_granularity > 0) {
+        const int previous_device = ggml_cuda_get_device();
+        ggml_cuda_set_device(device);
+        const cudaError_t err = cudaDeviceSetLimit(cudaLimitMaxL2FetchGranularity, l2_fetch_granularity);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: could not set CUDA%d L2 fetch granularity: %s\n", __func__, device, cudaGetErrorString(err));
+        }
+        if (previous_device != ggml_cuda_get_physical_device(device)) {
+            CUDA_CHECK(cudaSetDevice(previous_device));
+        }
+    }
+#endif
+
     ggml_backend_cuda_context * ctx = new ggml_backend_cuda_context(device);
     if (ctx == nullptr) {
         GGML_LOG_ERROR("%s: failed to allocate context\n", __func__);

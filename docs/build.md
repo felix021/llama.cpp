@@ -310,6 +310,10 @@ Consider setting `CUDA_SCALE_LAUNCH_QUEUES=4x`, which increases the CUDA command
 Override default, speed-optimized compute types for cuBLAS matrix multiplications.
 Legal values: `auto`, `f16`, `fp16`, `bf16`, `f32`, `fp32`.
 
+#### GGML_CUDA_L2_FETCH_GRANULARITY
+
+Set the maximum L2 cache fetch granularity in bytes on NVIDIA CUDA devices. Positive values up to `128` request a hint from the driver, which may clamp or ignore it. Unset or set to `0` to keep the driver default. The effect on performance depends on the device and workload.
+
 #### GGML_CUDA_MMQ_PREC
 
 Override the activation precision that the model requests for NVFP4 and MXFP4 matrix multiplications.
