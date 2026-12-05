@@ -847,6 +847,7 @@ public:
     // [base, swa] I32 [n_kv] position of each cell (-1 if empty), when the banded attention takes the distances
     // from the positions: the cells of several sequences, or a wrapped cache. Null when the cells are the positions
     ggml_tensor * self_k_pos[2] = { nullptr, nullptr };
+    ggml_tensor * self_base_mask_bits = nullptr; // I32 [ceil(n_kv_banded[0] / 32), n_tokens], one bit per visible cell
     // the banded attention may take the positions (1), else those ubatches are dense (0); 2 takes them for every
     // banded ubatch, also when the cells are the positions (a check: the result must not change)
     int banded_pos = 0;

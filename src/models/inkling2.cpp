@@ -522,6 +522,18 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
         (inp->self_k_pos[0] || (!inp->banded_pad && ubatch.pos != nullptr &&
             inp->n_kv_banded[0] == (uint32_t) ubatch.pos[n_tokens - 1] + 1));
 
+    static const int64_t pack_mask_min_kv = [] {
+        const char * env = getenv("LLAMA_INKLING_PACKED_MASK_FROM_KV");
+        return env ? std::strtoll(env, nullptr, 10) : 0;
+    }();
+    if (pack_mask_min_kv > 0 && inp->n_kv_banded[0] >= pack_mask_min_kv && n_tokens >= 64 &&
+            !banded_causal && cparams.kv_unified && cparams.causal_attn && !hparams.use_alibi && !ubatch.is_pos_2d() &&
+            cparams.n_seq_max <= 3) {
+        inp->self_base_mask_bits = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, (inp->n_kv_banded[0] + 31)/32, n_tokens);
+        ggml_set_input(inp->self_base_mask_bits);
+        ggml_set_name(inp->self_base_mask_bits, "attn_inp_base_mask_bits");
+    }
+
     ggml_tensor * inp_pos = build_inp_pos();
     // the query positions of the banded attention
     q_pos_banded = ggml_view_1d(ctx0, inp_pos, n_tokens, 0);
@@ -719,6 +731,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 ggml_flash_attn_ext_banded_set_causal(cur, true);
             }
             ggml_prec_set_acc(cur, GGML_PREC_F32);
+            if (!is_swa && m && inp->self_base_mask_bits && strcmp(reg, "CUDA") == 0) {
+                cur->src[3] = inp->self_base_mask_bits;
+                if (!ggml_backend_dev_supports_op(dev, cur)) {
+                    cur->src[3] = m;
+                }
+            }
             res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
             cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
             cb(cur, "kqv_out", il);

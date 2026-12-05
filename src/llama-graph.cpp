@@ -1493,6 +1493,10 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
 
+    if (self_base_mask_bits && self_base_mask_bits->buffer) {
+        attn_ctx->get_base()->set_input_packed_causal_mask(self_base_mask_bits, ubatch, n_kv_banded[0]);
+    }
+
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         attn_ctx->get_base()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
@@ -1630,6 +1634,10 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     const auto * mctx = static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx);
 
     this->mctx = mctx;
+
+    if (self_base_mask_bits && params.ubatch.is_pos_2d()) {
+        return false;
+    }
 
     bool res = true;
 

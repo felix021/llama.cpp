@@ -264,6 +264,7 @@ public:
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
     void set_input_cell_pos    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_packed_causal_mask(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv) const;
 
     // idx(i, j) = i*(extent + 1) + rel; out-of-band cells map to the zero column `extent`
     void set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
@@ -477,6 +478,7 @@ public:
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
     void set_input_cell_pos    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_packed_causal_mask(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv) const;
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;

@@ -2258,6 +2258,58 @@ void llama_kv_cache::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * 
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
+void llama_kv_cache::set_input_packed_causal_mask(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv) const {
+    GGML_ASSERT(n_stream == 1 && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && !ubatch->is_pos_2d());
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_backend_buffer_is_host(dst->buffer));
+    const uint32_t words = (n_kv + 31)/32;
+    GGML_ASSERT(dst->ne[0] == words && dst->ne[1] == ubatch->n_tokens && ggml_is_contiguous(dst));
+    const auto & cells = v_cells[0];
+    GGML_ASSERT(n_kv <= cells.size());
+    auto * result = static_cast<uint32_t *>(dst->data);
+
+    std::vector<uint32_t> common(words);
+    std::vector<std::pair<uint32_t, llama_pos>> varies_by_query;
+    std::vector<uint32_t> queries;
+    for (uint32_t q0 = 0; q0 < ubatch->n_seqs_unq; ++q0) {
+        const llama_seq_id id = ubatch->seq_id_unq[q0];
+        llama_pos first_pos = std::numeric_limits<llama_pos>::max();
+        llama_pos last_pos = std::numeric_limits<llama_pos>::min();
+        queries.clear();
+        for (uint32_t q = 0; q < ubatch->n_tokens; ++q) {
+            if (ubatch->seq_id[q][0] == id) {
+                queries.push_back(q);
+                first_pos = std::min(first_pos, ubatch->pos[q]);
+                last_pos = std::max(last_pos, ubatch->pos[q]);
+            }
+        }
+        if (queries.empty()) {
+            continue;
+        }
+        std::fill(common.begin(), common.end(), 0);
+        varies_by_query.clear();
+        for (uint32_t k = 0; k < n_kv; ++k) {
+            if (cells.is_empty(k) || !cells.seq_has(k, id)) {
+                continue;
+            }
+            const llama_pos pos = cells.pos_get(k);
+            if (pos <= first_pos) {
+                common[k/32] |= uint32_t(1) << (k%32);
+            } else if (pos <= last_pos) {
+                varies_by_query.emplace_back(k, pos);
+            }
+        }
+        for (uint32_t q : queries) {
+            auto * row = result + uint64_t(q)*words;
+            std::copy(common.begin(), common.end(), row);
+            for (const auto & [k, pos] : varies_by_query) {
+                if (pos <= ubatch->pos[q]) {
+                    row[k/32] |= uint32_t(1) << (k%32);
+                }
+            }
+        }
+    }
+}
+
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
@@ -3402,6 +3454,10 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
 
 void llama_kv_cache_context::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_cell_pos(dst, ubatch);
+}
+
+void llama_kv_cache_context::set_input_packed_causal_mask(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv) const {
+    kv->set_input_packed_causal_mask(dst, ubatch, n_kv);
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
